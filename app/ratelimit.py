@@ -13,13 +13,14 @@ class RateLimited(Exception):
         self.retry_after = retry_after
 
 
-def check(ip: str, action: str, limit: int, window_seconds: int = 60, amount: int = 1):
+def check(ip: str, action: str, limit: int, window_seconds: int = 60, amount: int = 1,
+          message: str = None):
     if limit <= 0:
         return
     since = int(time.time()) - window_seconds
     used = db.rate_sum(ip, action, since)
     if used + amount > limit:
-        raise RateLimited(retry_after=window_seconds)
+        raise RateLimited(message or "操作过于频繁，请稍后再试", retry_after=window_seconds)
     db.rate_add(ip, action, amount)
 
 
@@ -43,7 +44,8 @@ def check_auth(ip):
 
 def check_register(ip):
     """同 IP 每日注册上限：防止刷小号领每日免费额度。"""
-    check(ip, "register", Config.RL_REGISTER_PER_DAY, 86400)
+    check(ip, "register", Config.RL_REGISTER_PER_DAY, 86400,
+          message="当前网络今日注册数量已达上限，请明天再试")
 
 
 def error_response(err: RateLimited):

@@ -1,4 +1,6 @@
 """账号：注册 / 登录 / 登出 / 当前用户 / 积分卡密兑换"""
+from sqlite3 import IntegrityError
+
 from flask import Blueprint, g, jsonify, request
 
 from .. import db, ratelimit, security
@@ -36,7 +38,11 @@ def register():
     if db.get_user_by_email(email):
         return jsonify({"error": "该邮箱已注册"}), 409
 
-    db.create_user(email, security.hash_password(password), nickname)
+    try:
+        db.create_user(email, security.hash_password(password), nickname)
+    except IntegrityError:
+        # 并发下两个请求同时通过上面的查重，唯一索引在这里兜底
+        return jsonify({"error": "该邮箱已注册"}), 409
     user = db.get_user_by_email(email)
     token = security.login(user["id"], ip, request.headers.get("User-Agent", ""))
     return _set_cookie(jsonify({"user": security.public_user(user)}), token)
