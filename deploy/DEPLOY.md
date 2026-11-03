@@ -512,13 +512,61 @@ docker compose up -d --build
 docker compose logs -f --tail=50
 ```
 
-`storage/` 是挂载卷，重建容器不丢数据；表结构迁移在启动时自动执行。
+#### 升级会不会动数据库？不会
+
+数据在宿主机的 `./storage/` 里，通过 bind mount 映射进容器，**镜像重建只替换代码，不碰这个目录**：
+
+| 内容 | 升级时 |
+|---|---|
+| `storage/mp3dl.db`（用户、积分、卡密、流水） | 保持原样 |
+| `storage/cache/`（已下载音频） | 保持原样 |
+| `storage/.secret_key`（会话与直链签名密钥） | 保持原样 |
+| `storage/backups/` | 保持原样 |
+| 代码（`app/` `web/` `vendor/`） | 替换为新版 |
+| 表结构 | 启动时 `_migrate()` 幂等补列（`ALTER TABLE ADD COLUMN`，只加不改不删） |
+
+三条保障：
+
+1. `storage/` 在 `.gitignore` 和 `.dockerignore` 里 —— 既不进 Git，也不进镜像层，`git pull` 和 `docker build` 都碰不到它
+2. 镜像里的 `RUN mkdir -p storage/...` 建的是空目录，挂载时被宿主机目录整个盖住
+3. 启动逻辑里没有 `DROP TABLE`，唯一的 `DELETE` 是登出删单条 session、删单个缓存文件、`rate_events` 保留 7 天的 GC
+
+升级前确认挂载真的生效（输出里必须能看到 `.../storage -> /app/mp3dl/storage`）：
+
+```bash
+docker inspect mp3dl --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+```
+
+**三个会真删数据的操作，别碰：**
+
+| 操作 | 后果 |
+|---|---|
+| `docker compose exec mp3dl python tools/clean_test_data.py --yes` | 清空所有非管理员账号、卡密、流水、缓存 —— 这是给新站上线前用的，正式站永远别跑 |
+| `git clean -fdx` | 会把被忽略的 `storage/` 一起删掉 |
+| `rm -rf storage` 后没恢复备份 | 直接归零 |
+
+顺带一提：`docker compose down -v` 对 bind mount 不生效（`-v` 只删 named volume），但恢复章节里的 `rm -rf storage` 是真删，执行前务必先备份。
 
 如果 `git pull` 报冲突（通常是你在服务器上直接改过源码）：先 `git stash` 或 `git checkout -- .` 丢弃本地改动，再拉取。**配置文件走 `.env`，不需要改源码**。
 
 ### 备份
 
-完整备份（数据库 + `.secret_key` + 缓存索引 + 备份文件）：
+仓库自带一个在线备份脚本（SQLite `backup()` API，WAL 模式下也一致，服务不用停）：
+
+```bash
+cd /opt/mp3dl
+./deploy/backup.sh                  # -> storage/backups/db-<时间戳>.db
+./deploy/backup.sh /root/bak        # 存到别处
+KEEP_DAYS=30 ./deploy/backup.sh     # 只保留 30 天（默认 14）
+```
+
+建议加进 crontab，每天凌晨跑一次：
+
+```bash
+0 4 * * * cd /opt/mp3dl && ./deploy/backup.sh >/dev/null 2>&1
+```
+
+完整备份（数据库 + `.secret_key` + 缓存 + 备份文件，需短暂停机）：
 
 ```bash
 cd /opt/mp3dl
@@ -532,11 +580,12 @@ docker compose start
 ```bash
 docker compose exec mp3dl python -c "
 import sqlite3
-s = sqlite3.connect('storage/mp3dl.db')
-d = sqlite3.connect('/tmp/bak.db')
+s = sqlite3.connect('/app/mp3dl/storage/mp3dl.db')
+d = sqlite3.connect('/app/mp3dl/storage/backups/bak.db')
 s.backup(d); d.close()"
-docker cp mp3dl:/tmp/bak.db ./mp3dl-$(date +%F).db
 ```
+
+> 不要用 `cp storage/mp3dl.db` 代替：WAL 模式下主库文件可能缺最近的事务，复制出来是「旧一点」的库，极端情况下还会拷到写了一半的页。
 
 ### 恢复
 
