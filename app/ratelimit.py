@@ -18,10 +18,8 @@ def check(ip: str, action: str, limit: int, window_seconds: int = 60, amount: in
     if limit <= 0:
         return
     since = int(time.time()) - window_seconds
-    used = db.rate_sum(ip, action, since)
-    if used + amount > limit:
+    if not db.rate_try_add(ip, action, limit, since, amount):
         raise RateLimited(message or "操作过于频繁，请稍后再试", retry_after=window_seconds)
-    db.rate_add(ip, action, amount)
 
 
 def check_search(ip):
@@ -42,10 +40,12 @@ def check_auth(ip):
     check(ip, "auth", Config.RL_AUTH_PER_MIN, 60)
 
 
-def check_register(ip):
-    """同 IP 每日注册上限：防止刷小号领每日免费额度。"""
-    check(ip, "register", Config.RL_REGISTER_PER_DAY, 86400,
-          message="当前网络今日注册数量已达上限，请明天再试")
+def check_register(device_key):
+    """同一浏览器设备 24 小时只能成功注册 1 次。"""
+    check(
+        device_key, "register_device", Config.RL_REGISTER_DEVICE_PER_DAY, 86400,
+        message="当前设备注册已达上限，请 24 小时后再试",
+    )
 
 
 def error_response(err: RateLimited):

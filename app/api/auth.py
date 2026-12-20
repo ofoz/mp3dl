@@ -22,9 +22,9 @@ def _set_cookie(resp, token):
 @bp.post("/register")
 def register():
     ip = security.client_ip()
+    device_key = security.registration_device_key()
     ratelimit.check_auth(ip)
-    # 每个 IP 每天能注册的账号数：不卡的话「免费 10 首/天」可以靠小号无限续
-    ratelimit.check_register(ip)
+    ratelimit.check_register(device_key)
 
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip()
@@ -45,7 +45,9 @@ def register():
         return jsonify({"error": "该邮箱已注册"}), 409
     user = db.get_user_by_email(email)
     token = security.login(user["id"], ip, request.headers.get("User-Agent", ""))
-    return _set_cookie(jsonify({"user": security.public_user(user)}), token)
+    return security.attach_registration_device(
+        _set_cookie(jsonify({"user": security.public_user(user)}), token)
+    )
 
 
 @bp.post("/login")

@@ -88,8 +88,8 @@ class Config:
     RL_DOWNLOAD_PER_MIN = _env("MP3DL_RL_DOWNLOAD", 10, int)
     RL_DAILY_TRACKS = _env("MP3DL_RL_DAILY", 300, int)
     RL_AUTH_PER_MIN = _env("MP3DL_RL_AUTH", 10, int)
-    # 注册也要卡：否则「每天免费 10 首」可以靠无限注册小号绕过
-    RL_REGISTER_PER_DAY = _env("MP3DL_RL_REGISTER_DAY", 3, int)
+    # 同一浏览器设备每 24 小时只能注册 1 次；不同设备共用出口 IP 不互相影响
+    RL_REGISTER_DEVICE_PER_DAY = _env("MP3DL_RL_REGISTER_DEVICE_DAY", 1, int)
 
     # ---------- 计费（积分） ----------
     # 关掉后所有下载都不扣额度/积分，仅建议内网自用场景。

@@ -179,7 +179,7 @@ MP3DL_RL_SEARCH=20
 MP3DL_RL_DOWNLOAD=10
 MP3DL_RL_DAILY=300
 MP3DL_RL_AUTH=10
-MP3DL_RL_REGISTER_DAY=3
+MP3DL_RL_REGISTER_DEVICE_DAY=1
 
 # ---------- 卡密 ----------
 MP3DL_CARD_PREFIX=MP3
@@ -453,7 +453,7 @@ curl -s -o /dev/null -w "%{http_code}\n" https://mp3.dbas.fun/api/platforms   # 
 
 | #  | 检查项              | 期望                                     |
 | -- | ---------------- | -------------------------------------- |
-| 1  | 注册新账号            | 成功，且同 IP 第 4 次注册被拒（429）                |
+| 1  | 注册新账号            | 成功，且同一设备第 2 次注册被拒（429）；同出口 IP 的另一设备可注册 |
 | 2  | 登录后刷新页面          | 仍是登录态（不是掉线）                            |
 | 3  | 搜索「稻香」           | 进度逐一出现（不是最后一次性冒出）                      |
 | 4  | 点播放              | 能出声；Network 里音频地址是**源站 CDN**，不是本站      |
@@ -486,7 +486,7 @@ git status --short | grep -E "\.env|storage/" || echo "干净"
 ```ini
 MP3DL_RL_SEARCH=10        # 默认 20
 MP3DL_RL_DOWNLOAD=6       # 默认 10
-MP3DL_RL_REGISTER_DAY=1   # 默认 3，防批量注册小号薅免费额度
+MP3DL_RL_REGISTER_DEVICE_DAY=1  # 同一浏览器设备每 24 小时 1 次
 ```
 
 **③ 管理员邮箱别用可猜的**

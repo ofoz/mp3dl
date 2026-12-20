@@ -141,7 +141,7 @@
 - 积分流水落在 `credit_ledger`，用户可在「积分与卡密」弹窗看最近 5 条，
   管理员可查 `/api/admin/ledger`。
 
-防刷叠了四道：下载必须登录、同 IP 每日注册上限（默认 3）、IP 维度下载限频、
+防刷叠了四道：下载必须登录、同一浏览器设备每 24 小时限注册 1 次、IP 维度下载限频、
 IP 维度日曲目总量上限。内网自用可整体关掉计费：`MP3DL_BILLING=0`。
 
 ---
@@ -431,7 +431,7 @@ curl -b ck.txt localhost:9080/api/admin/stats
 | `MP3DL_RL_DOWNLOAD` | 10 | 每 IP 每分钟下载请求数 |
 | `MP3DL_RL_DAILY` | 300 | 每 IP 每日曲目总量 |
 | `MP3DL_RL_AUTH` | 10 | 每 IP 每分钟登录尝试 |
-| `MP3DL_RL_REGISTER_DAY` | 3 | 同 IP 每日可注册账号数（防刷小号领免费额度） |
+| `MP3DL_RL_REGISTER_DEVICE_DAY` | 1 | 同一浏览器设备每 24 小时可注册账号数（持久 Cookie） |
 
 ### 存储
 
@@ -485,7 +485,7 @@ python tests/smoke_live.py    # 真实端口冒烟：搜索 -> 下载 -> 扣费
 python tests/sec_probe.py     # 只读攻击面探测（不改数据）
 ```
 
-> 测注册相关用例时注意：注册接口按 IP 每日限 3 次，测试脚本必须给每次注册分配独立
+> 测注册相关用例时注意：注册接口按设备每 24 小时限 1 次，测试脚本必须给每次注册使用独立客户端
 > 模拟 IP，并在开跑前清掉 `rate_events` 里对应网段的记录，否则重复执行会被上一轮数据挡住。
 
 ---

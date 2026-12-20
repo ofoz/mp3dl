@@ -46,17 +46,18 @@ PROXY_IP = {"REMOTE_ADDR": "127.0.0.1"}              # 模拟反代在本机
 
 _ip_seq = [0]
 
-# 注册接口按 IP 每日限 3 次。测试用 198.18.0.0/16 这一段（保留地址，不可能是真实用户），
+# 注册接口按设备与 IP 每 24 小时各限 1 次。测试用 198.18.0.0/16 这一段（保留地址，不可能是真实用户），
 # 每次开跑先清掉本段的限流记录，否则重复执行会被上一轮的遗留数据挡住。
 db.execute("DELETE FROM rate_events WHERE ip LIKE '198.18.%'")
 
 
 def register(tag):
-    """每次注册分配独立模拟 IP，避免相互挤占每日注册配额。"""
+    """每次注册使用独立客户端与模拟 IP，避免相互挤占注册配额。"""
     email = f"{tag}{stamp}@sectest.com"
     _ip_seq[0] += 1
     ip = f"198.18.{_ip_seq[0] // 250}.{_ip_seq[0] % 250 + 1}"
-    r = c.post("/api/auth/register", json={"email": email, "password": "123456"},
+    client = app.test_client()
+    r = client.post("/api/auth/register", json={"email": email, "password": "123456"},
                environ_base={"REMOTE_ADDR": ip})
     assert r.status_code == 200, r.get_json()
     return email

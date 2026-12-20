@@ -156,7 +156,7 @@ def create_app():
 
     @app.errorhandler(ratelimit.RateLimited)
     def _rate_limited(err):
-        return ratelimit.error_response(err)
+        return security.attach_registration_device(ratelimit.error_response(err))
 
     @app.errorhandler(pricing.InsufficientCredits)
     def _insufficient_credits(err):

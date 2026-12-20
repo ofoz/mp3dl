@@ -13,7 +13,10 @@ from .services import pricing
 
 SESSION_COOKIE = "mp3dl_sid"
 SESSION_DAYS = 30
+DEVICE_COOKIE = "mp3dl_device"
+DEVICE_COOKIE_DAYS = 365
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,96}$")
 
 _trusted_nets = None
 
@@ -76,6 +79,41 @@ def login(uid, ip="", ua=""):
 def logout(token):
     if token:
         db.delete_session(token)
+
+
+def registration_device_id():
+    """取得用于注册限制的浏览器设备标识。
+
+    标识由服务端随机签发，保存在 HttpOnly Cookie 中。换代理 IP 时，
+    正常浏览器仍会携带这个 Cookie，因此设备限额不会被 IP 切换绕过。
+    """
+    value = (request.cookies.get(DEVICE_COOKIE) or "").strip()
+    if not DEVICE_ID_RE.fullmatch(value):
+        value = secrets.token_urlsafe(32)
+        g.registration_device_new = True
+    else:
+        g.registration_device_new = False
+    g.registration_device_id = value
+    return value
+
+
+def registration_device_key(device_id=None):
+    """返回不直接暴露 Cookie 原值的限流键。"""
+    device_id = device_id or registration_device_id()
+    digest = hashlib.sha256(device_id.encode("ascii")).hexdigest()
+    return f"device:{digest}"
+
+
+def attach_registration_device(resp):
+    """在注册响应或注册限流响应中补发设备 Cookie。"""
+    if getattr(g, "registration_device_new", False):
+        resp.set_cookie(
+            DEVICE_COOKIE, getattr(g, "registration_device_id", ""),
+            max_age=DEVICE_COOKIE_DAYS * 86400,
+            httponly=True, samesite="Lax", path="/",
+            secure=request.is_secure,
+        )
+    return resp
 
 
 def load_current_user():

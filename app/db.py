@@ -500,6 +500,33 @@ def rate_sum(ip, action, since_ts):
     return int(row["s"]) if row else 0
 
 
+def rate_try_add(ip, action, limit, since_ts, amount=1):
+    """原子地检查并记录限流事件，避免并发请求同时越过上限。"""
+    if limit <= 0:
+        return True
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM rate_events "
+            "WHERE ip=? AND action=? AND created_at>=?",
+            (ip, action, since_ts),
+        ).fetchone()
+        used = int(row[0] or 0)
+        if used + amount > limit:
+            conn.rollback()
+            return False
+        conn.execute(
+            "INSERT INTO rate_events(ip,action,amount,created_at) VALUES(?,?,?,?)",
+            (ip, action, amount, now()),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def rate_gc(older_than_ts):
     execute("DELETE FROM rate_events WHERE created_at<?", (older_than_ts,))
 
