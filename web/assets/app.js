@@ -100,6 +100,7 @@
     }
     const u = state.user;
     const w = walletOf();
+    syncPriceRules(w);
     const initial = (u.nickname || u.email || '?').slice(0, 1).toUpperCase();
     box.innerHTML =
       '<div class="userbox">' +
@@ -700,7 +701,7 @@
       '<span class="seltext">已选 <b>' + n + '</b> / ' + all.length + ' 首</span>' +
       '<span class="price' + (over ? ' over' : '') + '">' +
         (n ? 'MP3：' + planBits(mp3) + (over ? '（还差 ' + mp3.short + ' 积分）' : '')
-           : '勾选后浏览器直连音源、逐首保存，不走服务器带宽') +
+           : '勾选后逐首保存，免费额度下载换源后仍免费') +
       '</span>' +
       '<span class="spacer"></span>' +
       '<button class="btn sm" id="btnPickClear"' + (n ? '' : ' disabled') + '>清空</button>' +
@@ -773,17 +774,12 @@
           if (fallback.wallet) applyWallet(fallback.wallet);
           if (fallback.mode === 'job') {
             watchJob(fallback.job_id, quality);
-          } else if (fallback.mode === 'direct') {
-            triggerDirect(fallback.url);
           }
         }
-      } else if (data.mode === 'direct') {
-        toast('正在直连下载…' + (chargeText(data.charged) ? '（' + chargeText(data.charged) + '）' : ''));
-        triggerDirect(data.url);
       } else if (data.mode === 'job') {
         watchJob(data.job_id, quality);
         const note = chargeText(data.charged);
-        toast((quality === 'flac' ? '正在准备无损文件…' : '正在准备 MP3…') + (note ? '（' + note + '）' : ''));
+        toast((quality === 'flac' ? '正在准备无损文件…' : '正在准备 MP3…') + (note ? '（暂' + note + '）' : ''));
       }
     } catch (err) {
       const code = err.payload && err.payload.code;
@@ -855,37 +851,36 @@
           const base = '交付 ' + (i + 1) + '/' + ready.length + ' · ' + tag;
           setBatchTip(base, ((i) / ready.length) * 100);
           try {
-            if (item.mode === 'browser') {
-              await downloadInBrowser(item, null, (text) => {
-                setBatchTip(base + ' · ' + text, ((i + 0.5) / ready.length) * 100);
-              });
-            } else {
-              triggerDirect(item.url);
-            }
+            await downloadInBrowser(item, null, (text) => {
+              setBatchTip(base + ' · ' + text, ((i + 0.5) / ready.length) * 100);
+            });
+            state.spicked.delete(item.track_key);
             saved += 1;
           } catch (err) {
             console.warn('直连失败，转服务端：', item.track_key, err);
             failed.push(item);
           }
-          if (i < ready.length - 1) await sleep(quality === 'flac' ? 1200 : 320);
+          if (i < ready.length - 1) await sleep(320);
         }
       }
 
       // 直连没覆盖到的曲目 → 服务端任务；已扣的那笔挂过去，不会重复收钱
       const reuse = {};
       failed.forEach((f) => { if (f.charge_id) reuse[f.track_key] = f.charge_id; });
-      const serverKeys = needServer.map((x) => x.track_key).concat(failed.map((f) => f.track_key));
-
-      let jobInfo = null;
-      if (serverKeys.length) {
+      // 已付款的重试先提交，避免新曲目余额不足时连带阻塞。
+      let submitted = 0;
+      for (const group of [failed, needServer]) {
+        if (!group.length) continue;
+        const serverKeys = group.map((x) => x.track_key);
         setBatchTip('转服务端处理 ' + serverKeys.length + ' 首…', 96);
-        jobInfo = await api('/api/download/batch', {
+        const jobInfo = await api('/api/download/batch', {
           method: 'POST',
-          body: { track_keys: serverKeys, quality: quality, reuse_charge_ids: reuse },
+          body: { track_keys: serverKeys, quality, reuse_charge_ids: reuse },
         });
+        serverKeys.forEach((key) => state.spicked.delete(key));
+        submitted += jobInfo.total;
         if (jobInfo.wallet) applyWallet(jobInfo.wallet);
-        state.jobs.set(jobInfo.job_id, { id: jobInfo.job_id, quality: quality, autoDone: false });
-        startPolling();
+        watchJob(jobInfo.job_id, quality);
       }
 
       state.spicked.clear();
@@ -893,10 +888,10 @@
 
       const bits = [];
       if (saved) bits.push('已保存 ' + saved + ' 首');
-      if (serverKeys.length) bits.push(serverKeys.length + ' 首转服务端处理');
+      if (submitted) bits.push(submitted + ' 首转服务端处理');
       if (prep.skipped && prep.skipped.length) bits.push(prep.skipped.length + ' 首已失效');
       toast(bits.length ? bits.join('，') : '没有可下载的曲目', 4200);
-      if (serverKeys.length) switchTab('jobs');
+      if (submitted) switchTab('jobs');
     } catch (err) {
       renderResults();
       const code = err.payload && err.payload.code;
@@ -951,7 +946,9 @@
     } else {
       audio = new Uint8Array(await resp.arrayBuffer());
     }
-    if (!audio.length) throw new Error('音源返回空数据');
+    const id3 = audio[0] === 73 && audio[1] === 68 && audio[2] === 51;
+    const frame = audio[0] === 255 && (audio[1] & 0xe6) === 0xe2;
+    if (audio.length < 20 * 1024 || !(id3 || frame)) throw new Error('音源未返回有效 MP3');
 
     let cover = null;
     let mime = 'image/jpeg';
@@ -1011,14 +1008,14 @@
   /* 任务轮询 */
   function watchJob(jobId, quality) {
     if (!state.jobs.has(jobId)) {
-      state.jobs.set(jobId, { id: jobId, quality: quality, autoDone: quality !== 'flac' });
+      state.jobs.set(jobId, { id: jobId, quality: quality });
     }
     startPolling();
   }
 
   function startPolling() {
     if (state.polling) return;
-    state.polling = setInterval(pollJobs, 1200);
+    state.polling = true;
     pollJobs();
   }
 
@@ -1033,7 +1030,6 @@
   async function pollJobs() {
     const ids = Array.from(state.jobs.keys());
     if (!ids.length) {
-      clearInterval(state.polling);
       state.polling = null;
       return;
     }
@@ -1049,22 +1045,26 @@
             settled = true;   // 失败曲目会退回额度/积分，结算后刷新钱包
           }
           const doneItems = (detail.items || []).filter((i) => i.status === 'done' && i.file_id);
-          if (prev.autoDone && detail.kind === 'single') {
+          if (detail.kind === 'single') {
             // 单曲：直接落盘
             if (doneItems[0]) triggerDirect('/api/files/' + doneItems[0].file_id);
-            if (detail.status !== 'done') toast('下载失败：' + (((detail.items || [])[0] || {}).error || '未知原因'));
-          } else if (detail.kind === 'batch') {
+            if (detail.status !== 'done') toast('下载失败，' + (((detail.items || [])[0] || {}).error || '未知原因'));
+          } else if (detail.kind === 'batch' || detail.kind === 'playlist') {
             // 批量：不自动连发下载（浏览器会拦），提示到任务列表里点
+            const returned = detail.refunded || 0;
             toast(detail.status === 'done'
               ? '批量任务完成：' + doneItems.length + ' 首都好了，去任务列表点「下载」'
-              : '批量任务结束：成功 ' + doneItems.length + ' 首，失败 ' + (detail.failed || 0) + ' 首', 3800);
+              : '批量任务结束：成功 ' + doneItems.length + ' 首，失败 ' + (detail.failed || 0) + ' 首' +
+                (returned ? '，已退回 ' + returned + ' 首的积分或免费额度' : ''), 3800);
           }
           state.jobs.delete(id);   // 结束后交给 /api/jobs 列表，不再轮询
         }
       } catch (e) {
-        state.jobs.delete(id);
+        // 短时断网不应丢失任务的最终交付和退款通知。
+        if ([401, 403, 404].includes(e.status)) state.jobs.delete(id);
       }
     }
+    setTimeout(pollJobs, 1200);
     if (settled) syncWallet();
     renderActiveJobs();
   }
@@ -1171,8 +1171,7 @@
         body: { track_keys: keys, quality: 'mp3', title: state.playlist.title || '歌单' },
       });
       if (data.wallet) applyWallet(data.wallet);
-      state.jobs.set(data.job_id, { id: data.job_id, quality: 'mp3', autoDone: false });
-      startPolling();
+      watchJob(data.job_id, 'mp3');
       const zipBtn = $('#btnZip');
       zipBtn.disabled = false;
       zipBtn.dataset.job = data.job_id;

@@ -108,22 +108,14 @@ with app.app_context():
     pending = db.one("SELECT COUNT(*) c FROM charges WHERE user_id=? AND status!='refunded'", (uid2,))
     assert pending["c"] == 0, "402 时不该留下扣费记录"
 
-# 8. 无损走 302 直连（1 首，50 积分）
+# 8. 无损预取不扣费，交给可检测失败的服务端任务
 with app.app_context():
     db.add_credits(uid2, 50)
 r = c2.post("/api/download/batch/direct", json={"track_keys": [keys[0]], "quality": "flac"})
 body = show("flac", r)
 assert r.status_code == 200, body
-if body["ready"]:
-    item = body["ready"][0]
-    assert item["mode"] == "direct", item
-    assert item["charged"]["amount"] == 50, item
-    assert body["wallet"]["credits"] == 0, body["wallet"]
-    resp = c2.get(item["url"])
-    print("[flac302] %s -> %s" % (resp.status_code, (resp.headers.get("Location") or "")[:60]))
-    assert resp.status_code == 302
-else:
-    print("  该曲目源站无无损，走服务端：", body["need_server"])
-    assert body["need_server"] and body["need_server"][0]["reason"]
+assert not body["ready"], body
+assert body["need_server"][0]["track_key"] == keys[0]
+assert body["wallet"]["credits"] == 50, body["wallet"]
 
 print("ALL OK")

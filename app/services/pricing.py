@@ -9,6 +9,7 @@
 | 无损 FLAC | 50 积分/首 | 否 |
 
 扣费是「先占位、后结算」：任务型下载在提交时扣，单曲失败会退回；
+自动换源时，免费额度下载仍免费，只有实际扣过积分的下载按成功音源结算。
 批量任务逐首扣，失败的曲目各自退回，不让用户为没拿到的文件买单。
 """
 import time
@@ -99,6 +100,7 @@ def quote(user_id, items) -> dict:
     }
 
 
+@db.transaction()
 def charge(user_id, platform, quality, transcode=False, ref="", track="") -> dict:
     """扣一条下载权益，返回 charge 记录（含 id，用于后续结算 / 复用 / 退回）。
 
@@ -108,7 +110,7 @@ def charge(user_id, platform, quality, transcode=False, ref="", track="") -> dic
     info = unit_price(quality, transcode)
 
     if not Config.BILLING_ENABLED:
-        cid = db.add_charge(user_id, "free", 0, platform, quality, ref, track, status="committed")
+        cid = db.add_charge(user_id, "free", 0, platform, quality, ref, track, status="held")
         return {"id": cid, "kind": "free", "amount": 0, "free": True}
 
     if info["free_ok"] and db.take_free_quota(user_id, today(), Config.FREE_DAILY_TRACKS):
@@ -134,13 +136,36 @@ def commit(charge_info):
         db.settle_charge(charge_info["id"], "committed")
 
 
-def commit_ref(ref):
-    """按 ref 结算（任务里某一首成功）。"""
-    for row in db.get_charges_by_ref(ref):
-        if row["status"] == "held":
-            db.settle_charge(row["id"], "committed")
+@db.transaction()
+def commit_ref(ref, platform, transcode):
+    """记录实际音源。仅积分下载补退差额，余额不足则原占位保持有效。"""
+    active = [c for c in db.get_charges_by_ref(ref) if c["status"] != "refunded"]
+    if len(active) != 1 or active[0]["status"] != "held":
+        raise RuntimeError("下载占位记录异常")
+    row = active[0]
+    uid, quality = row["user_id"], row["quality"]
+    kind, amount = row["kind"], row["amount"]
+    if Config.BILLING_ENABLED and kind == "credit" and amount > 0 and platform != row["platform"]:
+        price = unit_price(quality, transcode)
+        day = today(row["created_at"])
+        if price["free_ok"] and db.take_free_quota(uid, day, Config.FREE_DAILY_TRACKS):
+            kind, amount = "free", 1
+            delta = row["amount"]
+        else:
+            amount = price["credits"]
+            delta = row["amount"] - amount
+        if delta:
+            balance = db.add_credits(uid, delta)
+            if balance is None:
+                raise InsufficientCredits(-delta, db.get_credits(uid), quality, platform)
+            db.ledger_add(uid, delta, balance, "refund" if delta > 0 else "charge", ref,
+                          f"换源差额 · {row['platform']} → {platform} · {quality}")
+    db.execute("""UPDATE charges SET platform=?, kind=?, amount=?, status='committed', settled_at=?
+                  WHERE id=?""", (platform, kind, amount, db.now(), row["id"]))
+    return row["id"]
 
 
+@db.transaction()
 def refund(charge_id, note="下载未完成，已退回") -> bool:
     """退回一条权益：免费额度还原、积分入账。重复调用不会重复退。"""
     row = db.get_charge(charge_id)
@@ -149,6 +174,8 @@ def refund(charge_id, note="下载未完成，已退回") -> bool:
     # 先原子占位再退钱：并发/重试时只有一个调用者能走到入账那一步
     if not db.claim_refund(charge_id):
         return False
+    if not row["amount"]:
+        return True
     if row["kind"] == "free":
         db.release_free_quota(row["user_id"], today(row["created_at"]))
     else:

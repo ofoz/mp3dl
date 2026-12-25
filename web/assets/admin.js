@@ -1,4 +1,4 @@
-/* 管理后台：概览 / 用户 / 卡密 / 流水
+/* 管理后台：概览 / 用户 / 下载记录 / 卡密 / 流水
    所有数据走 /api/admin/*，前端只负责展示与操作。 */
 (function () {
   'use strict';
@@ -52,12 +52,12 @@
   }
 
   const pad2 = (n) => String(n).padStart(2, '0');
-  function timeText(ts) {
+  function timeText(ts, seconds = false) {
     if (!ts) return '—';
     const d = new Date(Number(ts) * 1000);
     if (Number.isNaN(d.getTime())) return '—';
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
-      ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+      ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + (seconds ? ':' + pad2(d.getSeconds()) : '');
   }
 
   function fmtBytes(n) {
@@ -93,6 +93,7 @@
   function loadTab(name) {
     if (name === 'overview') return loadStats();
     if (name === 'users') return loadUsers(false);
+    if (name === 'downloads') return loadDownloads(false);
     if (name === 'codes') return loadCodes();
     if (name === 'ledger') return loadLedger();
   }
@@ -255,6 +256,70 @@
   };
   $('#btnUserReload').onclick = () => loadUsers(false);
   $('#btnUserMore').onclick = () => loadUsers(true);
+
+  /* ---------------- 下载记录 ---------------- */
+  function downloadRow(d) {
+    const username = d.nickname || d.email || ('用户 #' + d.user_id);
+    let category = '<span class="badge">未记录</span>';
+    if (d.category === 'paid') category = '<span class="badge soft">付费</span>' + num(d.credits) + ' 积分';
+    if (d.category === 'free') category = '<span class="badge ok">免费</span>';
+    return '<tr>' +
+      '<td><b>' + esc(username) + '</b>' +
+        (d.nickname && d.email ? '<div class="sub">' + esc(d.email) + '</div>' : '') + '</td>' +
+      '<td class="strong">' + esc(d.song_name || '未记录') + '</td>' +
+      '<td>' + esc(d.singers || '未记录') + '</td>' +
+      '<td class="nowrap">' + esc(d.platform_label || '未记录') + '</td>' +
+      '<td class="dim nowrap">' + timeText(d.created_at, true) + '</td>' +
+      '<td class="nowrap">' + category + '</td></tr>';
+  }
+
+  let downloadTimer, downloadRequest = 0;
+  async function loadDownloads(more) {
+    clearTimeout(downloadTimer);
+    const requestId = ++downloadRequest;
+    const tbody = $('#downloadTable tbody');
+    const meta = $('#downloadMeta');
+    const next = $('#btnDownloadMore');
+    const platform = $('#downloadPlatform');
+    const offset = more ? tbody.rows.length : 0;
+    const query = new URLSearchParams({
+      q: $('#downloadQ').value.trim(), category: $('#downloadCategory').value,
+      platform: platform.value, limit: 50, offset,
+    });
+    next.disabled = true;
+    meta.textContent = '加载中…';
+    try {
+      const data = await api('/api/admin/downloads?' + query);
+      if (requestId !== downloadRequest) return;
+      if (platform.options.length === 1) {
+        data.platforms.forEach((p) => platform.add(new Option(p.label, p.key)));
+      }
+      if (!more) {
+        tbody.innerHTML = '';
+        $('#tab-downloads .table-wrap').scrollTop = 0;
+      }
+      tbody.insertAdjacentHTML('beforeend', data.downloads.map(downloadRow).join(''));
+      const shown = tbody.rows.length;
+      if (!shown) tbody.innerHTML = '<tr class="empty-row"><td colspan="6">暂无匹配的下载记录</td></tr>';
+      meta.textContent = '共 ' + num(data.total) + ' 条，已显示 ' + num(shown) + ' 条';
+      next.hidden = shown >= data.total;
+    } catch (err) {
+      if (requestId !== downloadRequest) return;
+      meta.textContent = err.message;
+      if (!more) { tbody.innerHTML = ''; next.hidden = true; }
+    } finally {
+      if (requestId === downloadRequest) next.disabled = false;
+    }
+  }
+
+  $('#downloadQ').oninput = () => {
+    clearTimeout(downloadTimer);
+    downloadRequest++;
+    $('#btnDownloadMore').disabled = true;
+    downloadTimer = setTimeout(() => loadDownloads(false), 300);
+  };
+  $('#downloadPlatform').onchange = $('#downloadCategory').onchange = $('#btnDownloadReload').onclick = () => loadDownloads(false);
+  $('#btnDownloadMore').onclick = () => loadDownloads(true);
 
   /* ---------------- 调积分弹窗 ---------------- */
   let creditUser = null;

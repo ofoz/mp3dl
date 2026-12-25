@@ -36,13 +36,23 @@ def to_mp3(src_path: str, dst_path: str, bitrate: int = 320) -> bool:
         return False
 
 
-def probe_duration(path: str) -> int:
+def probe_duration(path: str, quality: str = "") -> int | None:
     try:
         with av.open(path, mode="r") as container:
+            if quality:
+                if not container.streams.audio:
+                    return None
+                codec = container.streams.audio[0].codec_context.name
+                if quality == "mp3" and codec not in {"mp3", "mp3float"}:
+                    return None
+                if quality == "flac" and not (is_lossless(codec) or codec.startswith(("pcm_", "dsd_", "wavpack"))):
+                    return None
+                if next(container.decode(audio=0), None) is None:
+                    return None
             if container.duration:
                 return int(container.duration / 1000000)
     except Exception:
-        pass
+        return None if quality else 0
     return 0
 
 

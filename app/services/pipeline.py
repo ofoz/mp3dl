@@ -1,13 +1,14 @@
 """单曲下载流水线：解析 -> 拉取 -> 转码 -> 打标 -> 入库缓存"""
 import hashlib
 import os
+import tempfile
 import time
 
 import requests
 
 from ..config import Config
 from .. import db
-from . import platforms, quality, tagger, transcode
+from . import tagger, transcode
 
 requests.packages.urllib3.disable_warnings()
 
@@ -78,48 +79,6 @@ def _cache_path(file_id, ext):
     return sub / f"{file_id}.{ext}"
 
 
-def _resolve(track_key, song, platform, target_quality):
-    """拿到可用的 SongInfo；链接失效则按歌名重新检索一次。"""
-    need_flac = target_quality == "flac"
-    if song is not None and getattr(song, "download_url", None) and not need_flac:
-        return song
-    name = (song.song_name if song else "") or ""
-    singers = (song.singers if song else "") or ""
-    if not name:
-        raise DownloadFailed("缺少曲目信息")
-    if need_flac:
-        song = None  # 无损必须重新按 flac 档解析
-    keyword = f"{name} {singers.split(',')[0]}".strip()
-    res = platforms.search_specific(platform, keyword, profile="flac" if need_flac else "mp3")
-    cands = res.get("tracks") or []
-    if not cands:
-        raise DownloadFailed("该平台未检索到可下载音源")
-    if need_flac:
-        cands = [c for c in cands if transcode.is_lossless(c.get("ext", ""))] or cands
-    best = _pick_best(cands, name, singers, need_lossless=need_flac)
-    hit = platforms.TRACKS.get(best["track_key"])
-    if not hit:
-        raise DownloadFailed("音源解析失败")
-    return hit[0]
-
-
-def _pick_best(cands, name, singers, need_lossless=False):
-    def score(t):
-        s = 0
-        if t["song_name"] == name:
-            s += 3
-        elif name and name in t["song_name"]:
-            s += 1
-        first_singer = (singers or "").split(",")[0].strip()
-        if first_singer and first_singer in (t["singers"] or ""):
-            s += 2
-        if need_lossless:
-            # 无损档优先挑真正的无损文件，避免挑到 mp3 后判定失败
-            s += 10 if transcode.is_lossless(t.get("ext", "")) else 0
-        return s
-    return max(cands, key=score)
-
-
 def ensure_file(song, platform, target_quality="mp3", track_meta=None, on_status=None):
     """主入口：确保磁盘上有该曲目的目标音质文件，返回 files 表行。"""
     def status(msg):
@@ -127,7 +86,6 @@ def ensure_file(song, platform, target_quality="mp3", track_meta=None, on_status
             on_status(msg)
 
     status("resolving")
-    song = _resolve(None, song, platform, target_quality)
     if song is None or not getattr(song, "download_url", None):
         raise DownloadFailed("无法解析下载直链")
 
@@ -144,52 +102,39 @@ def ensure_file(song, platform, target_quality="mp3", track_meta=None, on_status
 
     tmp_dir = Config.TMP_DIR
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_src = tmp_dir / f"{file_id}.src"
-    status("downloading")
-    size = fetch_to_file(song.download_url, str(tmp_src), platform, song)
+    final_ext = src_ext if target_quality == "flac" else "mp3"
+    final_path = _cache_path(file_id, final_ext)
+    # 多个任务可能换到同一首歌。临时文件相互隔离，完成校验后再发布。
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as work:
+        tmp_src = os.path.join(work, "source.mp3" if src_ext == "mp3" else "source")
+        status("downloading")
+        fetch_to_file(song.download_url, tmp_src, platform, song)
+        output = tmp_src
+        if final_ext == "mp3" and src_ext != "mp3":
+            status("transcoding")
+            output = os.path.join(work, "output.mp3")
+            if not transcode.to_mp3(tmp_src, output, Config.MP3_BITRATE):
+                raise DownloadFailed("转码失败")
 
-    try:
-        if target_quality == "flac":
-            final_ext, final_path = src_ext, _cache_path(file_id, src_ext)
-            os.replace(tmp_src, final_path)
-        else:
-            if src_ext == "mp3":
-                final_ext, final_path = "mp3", _cache_path(file_id, "mp3")
-                os.replace(tmp_src, final_path)
-            else:
-                status("transcoding")
-                final_ext, final_path = "mp3", _cache_path(file_id, "mp3")
-                ok = transcode.to_mp3(str(tmp_src), str(final_path), Config.MP3_BITRATE)
-                if not ok:
-                    raise DownloadFailed("转码失败")
-    finally:
-        if tmp_src.exists():
-            try:
-                tmp_src.unlink()
-            except OSError:
-                pass
-
-    status("tagging")
-    if final_ext == "mp3":
-        cover = tagger.read_cover_bytes(getattr(song, "cover_url", "") or "")
-        tagger.write_tags(
-            str(final_path),
-            title=getattr(song, "song_name", "") or "",
-            artist=getattr(song, "singers", "") or "",
-            album=getattr(song, "album", "") or "",
-            cover=cover,
-            lyric=getattr(song, "lyric", "") or "",
-        )
-
-    duration = transcode.probe_duration(str(final_path))
-    if not duration and getattr(song, "duration_s", None):
-        duration = int(song.duration_s)
+        duration = transcode.probe_duration(output, target_quality)
+        if duration is None:
+            raise DownloadFailed("音频无效或音质不符")
+        if not duration and getattr(song, "duration_s", None):
+            duration = int(song.duration_s)
+        if final_ext == "mp3":
+            status("tagging")
+            cover = tagger.read_cover_bytes(getattr(song, "cover_url", "") or "")
+            tagger.write_tags(
+                output, title=song.song_name or "", artist=song.singers or "",
+                album=getattr(song, "album", "") or "", cover=cover,
+                lyric=getattr(song, "lyric", "") or "",
+            )
+        os.replace(output, final_path)
     db.upsert_file(
         file_id, file_id, str(final_path), final_ext, os.path.getsize(final_path),
         target_quality, getattr(song, "song_name", "") or "", getattr(song, "singers", "") or "",
         duration, platform,
     )
-    status("done")
     return db.get_file(file_id)
 
 

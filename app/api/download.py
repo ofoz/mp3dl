@@ -3,7 +3,7 @@
 通道：
 - 普通 MP3：优先让浏览器直连音源、在用户机器上写 ID3（本站零音频流量）；
   不满足条件（需转码 / 无 CORS / 混合内容）自动降级为服务端流水线。
-- FLAC：签名直连 302，流量全在 CDN。
+- FLAC：服务端任务校验无损文件，失败时继续换源。
 - 需转码（QQ）与批量打包：服务端任务。
 
 计费：所有下载都必须登录。普通 MP3 先吃每日免费额度，超出按积分；
@@ -12,11 +12,11 @@ QQ（服务端转码）与无损直接按积分。单曲任务失败会退回，
 import os
 import time
 
-from flask import Blueprint, Response, g, jsonify, redirect, request, send_file
+from flask import Blueprint, Response, abort, g, jsonify, redirect, request, send_file
 
 from .. import db, ratelimit, security
 from ..config import Config
-from ..services import direct, jobs, pipeline, platforms, pricing, tagger
+from ..services import direct, jobs, platforms, pricing, tagger
 
 bp = Blueprint("download", __name__, url_prefix="/api")
 
@@ -102,12 +102,17 @@ def download():
     if not platforms.is_enabled(platform):
         return jsonify({"error": "该音源已下线，请换一个平台", "code": "platform_offline"}), 400
 
-    ratelimit.check_download(security.client_ip())
     reuse = _reusable_charge(user, data.get("reuse_charge_id"), track_key, platform, quality)
 
-    # 无损档 / 显式直连：只下发签名直链，流量全部走 CDN
-    if quality == "flac" or mode == "direct":
-        return _direct_download(song, platform, quality, user, reuse, track_key)
+    if data.get("reuse_charge_id") and not reuse:
+        abort(409, description="原扣费记录已过期或已使用，请查看下载任务")
+    if not reuse:
+        ratelimit.check_download(security.client_ip())
+
+    # 纯 302 无法知道 CDN 是否真的把文件交给了用户，也就无法在 403/404 时
+    # 换源和退款。无损与显式直连统一交给可验证结果的任务流水线。
+    if quality == "flac" or mode == "direct" or reuse:
+        return _job_response(song, platform, quality, user, reuse, track_key)
 
     # MP3 首选：浏览器自己去音源取字节，本地写 ID3，服务器只发几 KB 标签
     if quality == "mp3" and mode != "server" and Config.MP3_BROWSER_FIRST:
@@ -153,7 +158,7 @@ def _browser_download(song, platform, quality, user, reuse, track_key):
     charge = _bill(user, platform, quality, track_key, reuse)
     pricing.commit(charge)
 
-    token = direct.issue(final_url, song.song_name or "", song.singers or "", platform)
+    token = direct.issue(final_url, song.song_name or "", song.singers or "", platform, charge_id=charge["id"])
 
     # 封面优先也走 CDN 直连（几十上百 KB，能省则省），拿不到才退回本站代理
     cover = tagger.usable_cover(getattr(song, "cover_url", "") or "")
@@ -181,20 +186,6 @@ def _browser_download(song, platform, quality, user, reuse, track_key):
     })
     resp.headers["X-Download-Mode"] = "browser"
     return resp
-
-
-def _lossless_url(song, platform):
-    """无损能否拿到可直连的源；返回 (target, url) 或 (None, None)。"""
-    try:
-        target = pipeline._resolve(None, song, platform, "flac")
-    except Exception:
-        return None, None
-    if not pipeline.transcode.is_lossless(getattr(target, "ext", "")):
-        return None, None
-    url = getattr(target, "download_url", None)
-    if not url or not str(url).startswith("http"):
-        return None, None
-    return target, url
 
 
 def _why_server(song, platform):
@@ -255,20 +246,14 @@ def download_batch_direct():
             "code": "track_expired",
         }), 404
 
-    ratelimit.check_download(security.client_ip(), len(picked))
-
     page_https = bool(request.is_secure or Config.SITE_HTTPS)
     origin = request.host_url.rstrip("/")
 
     ready, need_server = [], []
     for key, song, platform in picked:
-        if quality == "flac":
-            target, url = _lossless_url(song, platform)
-            if target and (direct.is_https(url) or not page_https):
-                ready.append({"track_key": key, "mode": "direct", "song": target,
-                              "platform": platform, "url": url})
-            else:
-                need_server.append({"track_key": key, "reason": "源站无损不可直连"})
+        if quality == "flac" or not Config.MP3_BROWSER_FIRST:
+            # 纯 302 的后续 CDN 错误浏览器无法反馈，必须交给任务队列换源。
+            need_server.append({"track_key": key, "reason": "由服务端校验并交付"})
             continue
         final_url = _browser_url(song, page_https, origin)
         if final_url:
@@ -277,8 +262,9 @@ def download_batch_direct():
         else:
             need_server.append({"track_key": key, "reason": _why_server(song, platform)})
 
-    # 只为「确实能给通道」的曲目扣费；中途余额不够就把已扣的整批退回
+    # 只为直连曲目扣费，未扣费的曲目由服务端任务计费。
     if ready:
+        ratelimit.check_download(security.client_ip(), len(ready))
         plan = pricing.quote(user["id"], [
             {"quality": quality, "transcode": platforms.needs_transcode(x["platform"])}
             for x in ready
@@ -293,31 +279,17 @@ def download_batch_direct():
                 "wallet": pricing.wallet(user["id"]),
             }), 402
 
-        done = []
-        try:
+        with db.transaction():
             for item in ready:
-                charge = pricing.charge(
-                    user["id"], item["platform"], quality,
-                    transcode=platforms.needs_transcode(item["platform"]),
-                    track=item["track_key"],
-                )
+                charge = _bill(user, item["platform"], quality, item["track_key"])
                 pricing.commit(charge)
-                done.append(charge)
                 item["charge"] = charge
-        except pricing.InsufficientCredits as err:
-            for charge in done:
-                pricing.refund(charge["id"], "批量直连中止，已退回")
-            return jsonify({
-                "error": str(err), "code": "credits_insufficient",
-                "need": err.need, "balance": err.balance, "short": err.short,
-                "wallet": pricing.wallet(user["id"]),
-            }), 402
 
     out = []
     for item in ready:
         song = item["song"]
         token = direct.issue(item["url"], song.song_name or "", song.singers or "",
-                             item["platform"])
+                             item["platform"], charge_id=item["charge"]["id"])
         row = {
             "track_key": item["track_key"],
             "mode": item["mode"],
@@ -411,6 +383,8 @@ def download_batch():
             hit = _reusable_charge(user, reuse_raw.get(key), key, platform, quality)
             if hit:
                 reuse_map[key] = hit
+            elif reuse_raw.get(key):
+                abort(409, description="原扣费记录已过期或已使用，请查看下载任务")
 
     # 先算总账再动手：免费额度能抵几首、还要多少积分，一次说清楚
     plan = pricing.quote(user["id"], [
@@ -427,7 +401,8 @@ def download_batch():
             "wallet": pricing.wallet(user["id"]),
         }), 402
 
-    ratelimit.check_download(security.client_ip(), len(picked))
+    if len(picked) > len(reuse_map):
+        ratelimit.check_download(security.client_ip(), len(picked) - len(reuse_map))
     job_id = create_paid_job(
         user, [platforms.track_payload(s, p) for _, s, p in picked], quality,
         kind="batch", title=f"批量下载 {len(picked)} 首", reuse_map=reuse_map,
@@ -449,22 +424,19 @@ def create_paid_job(user, tracks, quality, kind, title, ip=None, reuse_map=None)
     """
     ip = ip or security.client_ip()
     reuse_map = reuse_map or {}
-    job_id = jobs.create_job(kind, tracks, quality, user["id"], ip, title=title)
-    try:
+    with db.transaction():
+        job_id = jobs.create_job(kind, tracks, quality, user["id"], ip, title=title)
         for idx, track in enumerate(tracks):
             reuse = reuse_map.get(track["track_key"])
             if reuse:
-                db.attach_charge_job(reuse["id"], job_id, idx)
+                if not db.attach_charge_job(reuse["id"], job_id, idx):
+                    abort(409, description="该笔扣费已有下载任务")
                 continue
             pricing.charge(
                 user["id"], track["platform"], quality,
                 transcode=platforms.needs_transcode(track["platform"]),
                 ref=f"{job_id}:{idx}", track=track["track_key"],
             )
-    except pricing.InsufficientCredits:
-        db.update_job(job_id, status="failed")
-        pricing.refund_job(job_id)
-        raise
     jobs.start(job_id)
     return job_id
 
@@ -502,60 +474,21 @@ def cover_proxy(token):
     return resp
 
 
-def _direct_download(song, platform, quality, user, reuse, track_key):
-    target = song
-    if quality == "flac":
-        try:
-            target = pipeline._resolve(None, song, platform, "flac")
-        except Exception:
-            return jsonify({"error": "该曲目暂未找到无损音源", "code": "lossless_unavailable"}), 404
-        if not pipeline.transcode.is_lossless(getattr(target, "ext", "")):
-            return jsonify({"error": "该曲目在源站没有无损版本", "code": "lossless_unavailable"}), 404
-
-    url = getattr(target, "download_url", None)
-    if not url or not str(url).startswith("http"):
-        return jsonify({"error": "音源链接无效，请重试", "code": "track_expired"}), 404
-    if not direct.is_https(url) and request.is_secure:
-        # 混合内容会被浏览器拦截，退回服务端中转（同一条扣费，不重复收）
-        return _job_response(song, platform, quality, user, reuse, track_key,
-                             note="源站不支持加密直连，已改为服务端中转")
-
-    charge = _bill(user, platform, quality, track_key, reuse)
-    pricing.commit(charge)
-
-    token = direct.issue(url, target.song_name or "", target.singers or "", platform)
-    return jsonify({
-        "mode": "direct",
-        "url": f"/api/dl/{token}",
-        "filename": _safe_filename(target.song_name, target.singers, getattr(target, "ext", quality)),
-        "note": "直连下载，文件名由源站决定" if quality != "flac" else "",
-        "quality": quality,
-        "charge_id": charge["id"],
-        "charged": _charged_payload(charge),
-        "wallet": _wallet(user),
-    })
-
-
-def _job_response(song, platform, quality, user, reuse, track_key, note=""):
-    """服务端任务：先建任务再扣费，扣费失败就把任务标失败，避免出现白跑的空任务。"""
-    job_id = jobs.create_job("single", [platforms.track_payload(song, platform)], quality,
-                             user["id"], security.client_ip(), title=song.song_name or "")
-    try:
+def _job_response(song, platform, quality, user, reuse, track_key):
+    """单曲任务与扣费一起创建，复用直连扣费时只能绑定一次。"""
+    track = platforms.track_payload(song, platform)
+    with db.transaction():
+        job_id = jobs.create_job("single", [track], quality, user["id"], security.client_ip(),
+                                 title=song.song_name or "")
         charge = _bill(user, platform, quality, track_key, reuse)
-    except pricing.InsufficientCredits:
-        db.update_job(job_id, status="failed")
-        raise
-    # 复用来的那笔也挂到新任务上：任务失败时才能按 ref 退回
-    db.attach_charge_job(charge["id"], job_id)
+        if not db.attach_charge_job(charge["id"], job_id):
+            abort(409, description="该笔扣费已有下载任务")
     jobs.start(job_id)
-    payload = {
+    return jsonify({
         "mode": "job", "job_id": job_id, "quality": quality,
         "charge_id": charge["id"], "charged": _charged_payload(charge),
         "wallet": _wallet(user),
-    }
-    if note:
-        payload["note"] = note
-    return jsonify(payload)
+    })
 
 
 @bp.get("/dl/<path:token>")
@@ -566,8 +499,9 @@ def direct_download(token):
     user = getattr(g, "user", None)
     if not user:
         return _login_required()
-    db.log_download(user["id"], security.client_ip(), payload.get("p", ""),
-                    payload.get("n", ""), "direct", 0)
+    if request.method == "GET" and payload.get("cid"):
+        db.log_download(payload["cid"], security.client_ip(), payload["n"], payload["s"],
+                        browser_user_id=user["id"])
     resp = redirect(payload["u"], code=302)
     for key, value in direct.safe_redirect_headers().items():
         resp.headers[key] = value
@@ -586,8 +520,7 @@ def get_file(file_id):
         return jsonify({"error": "文件已过期，请重新下载"}), 404
     db.touch_file(row["id"])
     name = _safe_filename(row["song_name"], row["singers"], row["ext"])
-    db.log_download(user["id"], security.client_ip(), row["platform"], row["song_name"],
-                    row["quality"], int(row["size"] or 0))
+    # 服务端任务已逐首记账，重复取文件和断点续传不再新增下载记录。
     return send_file(row["path"], as_attachment=True, download_name=name,
                      mimetype="audio/mpeg" if row["ext"] == "mp3" else "application/octet-stream",
                      conditional=True)

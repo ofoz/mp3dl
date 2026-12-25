@@ -68,13 +68,14 @@
       </div>
     </div>
 
+    <p class="sub">MP3 下载失败会自动换源。免费额度下载仍免费，积分下载按成功音源结算。</p>
     <div id="batchBar"></div>
     <div id="results"></div>
   </section>
 
   <section id="tab-playlist" hidden>
     <div class="hero">
-      <div class="hero-pill"><span class="pulse"></span>逐首计费 · 失败自动退回</div>
+      <div class="hero-pill"><span class="pulse"></span>逐首结算 · 全部音源失败自动退回积分或免费额度</div>
       <h1>粘贴歌单链接，<span class="grad">整单带走</span></h1>
       <p>支持网易云 / QQ音乐 / 酷狗歌单，解析后一键打包</p>
     </div>
@@ -90,6 +91,7 @@
           酷狗 <code>kugou.com/yy/special/single/</code>。私密歌单无法解析。
         </div>
       </div>
+      <p class="sub">自动换源后，免费额度下载仍免费，积分下载按成功音源结算。</p>
       <div id="playlistStatus"></div>
       <div id="playlistResult"></div>
     </div>
@@ -107,8 +109,8 @@
       </div>
       <div class="feat">
         <span class="n">03</span>
-        <b>失败自动退积分</b>
-        <p>每首单独结算，哪首没下成功，那首的积分原路退回</p>
+        <b>失败自动退回</b>
+        <p>每首单独结算，没下成功的曲目会退回积分或免费额度</p>
       </div>
     </div>
   </section>
@@ -161,7 +163,8 @@
     <div class="rules">
       <div>每日免费：普通 MP3 <b id="ruleFree">10</b> 首/天（网易云 / 酷狗）</div>
       <div>超出后：普通 MP3 <b id="ruleMp3">10</b> 积分/首</div>
-      <div>QQ 音乐：需服务端转码，<b id="ruleTc">10</b> 积分/首（不占免费额度）</div>
+      <div>直接选择 QQ 音乐：<b id="ruleTc">10</b> 积分/首（不占免费额度）</div>
+      <div>自动换源：免费额度下载仍免费，积分下载按成功音源结算</div>
       <div>无损 FLAC：<b id="ruleFlac">50</b> 积分/首</div>
     </div>
     <div class="field">

@@ -123,10 +123,8 @@ cid = r.get_json()["charge_id"]
 r = c.post("/api/download", json={"track_key": tk, "quality": "flac", "reuse_charge_id": cid})
 body = r.get_json()
 print("   flac:", r.status_code, body.get("charged"), body.get("error"))
-assert r.status_code in (200, 402, 404), body
-if r.status_code == 200:
-    assert body["charged"]["reuse"] is False, body
-    assert body["charged"]["amount"] == 50, body
+assert r.status_code == 409, body
+assert db.get_charge(cid)["quality"] == "mp3"
 
 print("== 11. QQ 转码 / 无损 计费规则（单元）==")
 with app.app_context():

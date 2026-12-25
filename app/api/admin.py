@@ -1,4 +1,4 @@
-"""管理后台：站点数据 / 用户列表 / 发放积分 / 生成卡密"""
+"""管理后台：站点数据 / 用户列表 / 下载记录 / 发放积分 / 生成卡密"""
 import secrets
 import time
 from functools import wraps
@@ -7,6 +7,7 @@ from flask import Blueprint, g, jsonify, request
 
 from .. import db, security
 from ..config import Config
+from ..services import platforms
 
 bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
@@ -29,6 +30,17 @@ def now():
     return int(time.time())
 
 
+# 概览和明细统一按最终结算统计，排除直连失败后重试中或已退款的记录。
+_DOWNLOADS = """
+    SELECT d.id, d.user_id, d.song_name, d.singers, d.platform, d.created_at,
+           CASE WHEN c.id IS NULL THEN 'unknown'
+                WHEN c.kind='credit' AND c.amount>0 THEN 'paid' ELSE 'free' END AS category,
+           CASE WHEN c.kind='credit' THEN c.amount ELSE 0 END AS credits
+    FROM download_logs d LEFT JOIN charges c ON c.id=d.charge_id
+    WHERE d.charge_id IS NULL OR c.status='committed'
+"""
+
+
 @bp.get("/stats")
 @admin_required
 def stats():
@@ -36,9 +48,9 @@ def stats():
     credits = db.one("SELECT COALESCE(SUM(credits),0) AS s FROM users")["s"]
     files = db.one("SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM files")
     jobs_total = db.one("SELECT COUNT(*) AS c FROM jobs")["c"]
-    downloads = db.one("SELECT COUNT(*) AS c FROM download_logs")["c"]
     since = now() - 86400
-    downloads_24h = db.one("SELECT COUNT(*) AS c FROM download_logs WHERE created_at>=?", (since,))["c"]
+    downloads = db.one(f"SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE created_at>=?) AS recent FROM ({_DOWNLOADS})",
+                       (since,))
     unpaid = db.one("SELECT COUNT(*) AS c FROM credit_codes WHERE used_by=0")["c"]
     codes_used = db.one("SELECT COUNT(*) AS c FROM credit_codes WHERE used_by>0")["c"]
     users_24h = db.one("SELECT COUNT(*) AS c FROM users WHERE created_at>=?", (since,))["c"]
@@ -59,7 +71,7 @@ def stats():
         "charged_credits_24h": int(charged_today),
         "free_tracks_24h": int(free_today),
         "files": files["c"], "storage_bytes": int(files["s"]),
-        "jobs": jobs_total, "downloads": downloads, "downloads_24h": downloads_24h,
+        "jobs": jobs_total, "downloads": downloads["total"], "downloads_24h": downloads["recent"],
         "cache_limit_gb": Config.CACHE_MAX_GB,
         "prices": {
             "mp3": Config.PRICE_CREDIT_MP3,
@@ -68,6 +80,37 @@ def stats():
         },
         "free_daily": Config.FREE_DAILY_TRACKS,
     })
+
+
+@bp.get("/downloads")
+@admin_required
+def downloads():
+    keyword = request.args.get("q", "").strip()
+    category = request.args.get("category", "")
+    platform = request.args.get("platform", "").strip()
+    limit = request.args.get("limit", 50, type=int)
+    offset = request.args.get("offset", 0, type=int)
+    if category not in ("", "paid", "free", "unknown") or not 1 <= limit <= 200 or not 0 <= offset < 2**63:
+        return jsonify({"error": "类别或分页参数不正确"}), 400
+
+    sql = f" FROM ({_DOWNLOADS}) d LEFT JOIN users u ON u.id=d.user_id WHERE 1=1"
+    args = []
+    if category:
+        sql += " AND d.category=?"
+        args.append(category)
+    if platform:
+        sql += " AND d.platform=?"
+        args.append(platform)
+    if keyword:
+        sql += """ AND (u.email LIKE ? OR u.nickname LIKE ? OR d.song_name LIKE ? OR d.singers LIKE ?)"""
+        args.extend([f"%{keyword}%"] * 4)
+    total = db.one("SELECT COUNT(*) AS n" + sql, args)["n"]
+    rows = db.query("SELECT d.*, u.nickname, u.email" + sql + " ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?",
+                    args + [limit, offset])
+    for row in rows:
+        row["platform_label"] = platforms.PLATFORMS.get(row["platform"], {}).get("label", row["platform"])
+    sources = [{"key": key, "label": platforms.PLATFORMS[key]["label"]} for key in platforms.ENABLED_SOURCES]
+    return jsonify({"downloads": rows, "total": total, "platforms": sources})
 
 
 @bp.get("/users")

@@ -4,6 +4,7 @@ import time
 import json
 import secrets
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from .config import Config
@@ -150,10 +151,12 @@ CREATE INDEX IF NOT EXISTS idx_ledger_user ON credit_ledger(user_id, created_at)
 
 CREATE TABLE IF NOT EXISTS download_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    charge_id INTEGER,
     user_id INTEGER DEFAULT 0,
     ip TEXT DEFAULT '',
     platform TEXT DEFAULT '',
     song_name TEXT DEFAULT '',
+    singers TEXT DEFAULT '',
     quality TEXT DEFAULT '',
     size INTEGER DEFAULT 0,
     created_at INTEGER NOT NULL
@@ -181,7 +184,15 @@ def init_db():
 
 
 def _migrate(conn):
-    """老库补列：users.credits / files.token 都是后加的。"""
+    """老库补列，保留旧数据。"""
+    log_cols = {row["name"] for row in conn.execute("PRAGMA table_info(download_logs)")}
+    if "singers" not in log_cols:
+        conn.execute("ALTER TABLE download_logs ADD COLUMN singers TEXT DEFAULT ''")
+    if "charge_id" not in log_cols:
+        conn.execute("ALTER TABLE download_logs ADD COLUMN charge_id INTEGER")
+    # 旧日志没有可确定的扣费编号，保留 NULL，不按歌名或时间猜测类别。
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_download_charge ON download_logs(charge_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_download_time ON download_logs(created_at, id)")
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
     if "credits" not in cols:
         conn.execute("ALTER TABLE users ADD COLUMN credits INTEGER DEFAULT 0")
@@ -222,10 +233,27 @@ def one(sql, args=()):
     return rows[0] if rows else None
 
 
+@contextmanager
+def transaction():
+    """同一线程内把多步记账和状态更新一起提交，嵌套调用由最外层提交。"""
+    if getattr(_local, "in_transaction", False):
+        yield
+        return
+    conn = get_conn()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _local.in_transaction = True
+        try:
+            yield
+        finally:
+            _local.in_transaction = False
+
+
 def execute(sql, args=()):
     conn = get_conn()
     cur = conn.execute(sql, args)
-    conn.commit()
+    if not getattr(_local, "in_transaction", False):
+        conn.commit()
     return cur
 
 
@@ -286,13 +314,11 @@ def take_free_quota(uid, day, limit):
     limit = int(limit)
     if limit <= 0:
         return False
-    conn = get_conn()
-    cur = conn.execute(
+    cur = execute(
         """INSERT INTO free_quota(user_id,day,used) VALUES(?,?,1)
            ON CONFLICT(user_id,day) DO UPDATE SET used=used+1 WHERE used < ?""",
         (uid, day, limit),
     )
-    conn.commit()
     return cur.rowcount > 0
 
 
@@ -345,7 +371,12 @@ def attach_charge_job(charge_id, job_id, idx=0):
 
     idx 要跟任务里的条目序号对齐：批量任务逐条按 `job_id:idx` 记账。
     """
-    execute("UPDATE charges SET ref=? WHERE id=?", (f"{job_id}:{int(idx)}", int(charge_id)))
+    cur = execute(
+        """UPDATE charges SET ref=?, status='held', settled_at=0
+           WHERE id=? AND ref='' AND status!='refunded'""",
+        (f"{job_id}:{int(idx)}", int(charge_id)),
+    )
+    return cur.rowcount == 1
 
 
 def ledger_add(user_id, delta, balance, kind, ref="", note=""):
@@ -554,10 +585,18 @@ def list_credit_codes(limit=100):
     return query("SELECT * FROM credit_codes ORDER BY created_at DESC LIMIT ?", (limit,))
 
 
-def log_download(user_id, ip, platform, song_name, quality, size):
+def log_download(charge_id, ip, song_name, singers, size=0, *, browser_user_id=None):
+    """一笔权益一条记录。直连转任务后，用最终交付的曲目信息覆盖原记录。"""
     execute(
-        "INSERT INTO download_logs(user_id,ip,platform,song_name,quality,size,created_at) VALUES(?,?,?,?,?,?,?)",
-        (user_id, ip, platform, song_name, quality, size, now()),
+        """INSERT INTO download_logs(charge_id,user_id,ip,platform,song_name,singers,quality,size,created_at)
+           SELECT id,user_id,:ip,platform,:name,:singers,quality,:size,:time FROM charges
+           WHERE id=:cid AND status='committed'
+             AND (:browser_uid IS NULL OR (user_id=:browser_uid AND ref=''))
+           ON CONFLICT(charge_id) DO UPDATE SET ip=excluded.ip, platform=excluded.platform,
+               song_name=excluded.song_name, singers=excluded.singers, size=excluded.size,
+               created_at=excluded.created_at WHERE :browser_uid IS NULL""",
+        dict(cid=charge_id, ip=ip, name=song_name, singers=singers, size=size, time=now(),
+             browser_uid=browser_user_id),
     )
 
 

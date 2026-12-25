@@ -119,6 +119,13 @@ table.grid .empty-row td { text-align: center; color: var(--text-3); padding: 40
 .dim { color: var(--text-3); }
 .nowrap { white-space: nowrap; }
 
+#downloadQ { width: 260px; }
+#downloadTable { min-width: 800px; }
+#downloadTable th:nth-child(1) { width: 22%; }
+#downloadTable th:nth-child(2) { width: 21%; }
+#downloadTable td { overflow-wrap: anywhere; }
+#downloadTable .badge { margin-right: 6px; }
+
 /* 顶栏：退出登录做成「破坏性操作」的视觉，避免和「返回站点」混淆 */
 .adm-mail { font-size: 13px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btn.ghost.danger { color: var(--danger); }
@@ -170,11 +177,39 @@ table.grid .empty-row td { text-align: center; color: var(--text-3); padding: 40
 .guard-box .btn { display: inline-block; padding: 10px 22px; }
 
 @media (max-width: 1080px) {
+  #admUser .adm-mail { display: none; }
+  #admTabs button { padding-inline: 10px; }
   .stat-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
 @media (max-width: 760px) {
   .adm-tag { display: none; }
+  .top-inner { flex-wrap: wrap; height: auto; padding-block: 8px; }
+  #admUser { margin-left: auto; }
+  #admTabs { order: 3; flex-basis: 100%; }
+  #admTabs button { flex: 1; padding-inline: 5px; }
+  #downloadQ { flex-basis: 100%; }
+  #downloadPlatform, #downloadCategory { flex: none; }
+  #downloadMeta { flex-basis: 100%; }
+  #downloadTable { min-width: 0; display: block; }
+  #downloadTable thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  #downloadTable tbody { display: block; }
+  #downloadTable tbody tr:not(.empty-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  #downloadTable tr:not(.empty-row) td { border: 0; padding: 0; }
+  #downloadTable td:nth-child(2) { grid-area: 1 / 1; font-size: 15px; }
+  #downloadTable td:nth-child(3) { grid-area: 2 / 1; }
+  #downloadTable td:nth-child(4) { grid-area: 2 / 2; text-align: right; }
+  #downloadTable td:nth-child(6) { grid-area: 1 / 2; text-align: right; }
+  #downloadTable td:nth-child(1) { grid-area: 3 / 1 / 4 / -1; font-size: 12px; color: var(--text-3); }
+  #downloadTable td:nth-child(1) .sub { display: inline; margin-left: 6px; }
+  #downloadTable td:nth-child(5) { grid-area: 4 / 1 / 5 / -1; font-size: 12px; color: var(--text-3); }
+  #downloadTable .empty-row, #downloadTable .empty-row td { display: block; }
   /* 后台小屏右侧只有两个按钮，空间够，把站名放回来 */
   .brand span.txt { display: inline; font-size: 16px; }
   /* 小屏顶栏只留两个按钮，邮箱和徽章收起来，否则会把 tab 区域挤没 */

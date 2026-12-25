@@ -62,10 +62,10 @@ def download_playlist():
         return jsonify({"error": "请至少选择一首歌"}), 400
     if len(track_keys) > Config.MAX_PLAYLIST_TRACKS:
         return jsonify({"error": f"单次最多 {Config.MAX_PLAYLIST_TRACKS} 首"}), 400
-    if quality == "flac":
+    if quality != "mp3":
         return jsonify({
             "error": "批量打包暂只支持 MP3 320k",
-            "hint": "无损音质请单曲下载（直连，速度更快）",
+            "hint": "无损音质请在搜索结果中下载",
         }), 400
 
     tracks = []

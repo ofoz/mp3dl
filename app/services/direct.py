@@ -1,16 +1,7 @@
-"""直连下载：音频字节不经过本站。
+"""浏览器直连 MP3：页面使用 fetch 读取音频并在本地写标签。
 
-两条通道，按「浏览器能不能读到字节」自动选：
-
-1. **302 直连**（FLAC / 兜底）：服务端只回一个跳转，浏览器自己去 CDN 取。
-   缺点是拿不到文件名、也没法写标签。
-2. **浏览器取流 + 本地打标**（MP3 首选）：页面用 fetch 把音频读到内存，
-   在用户机器上用 JS 写 ID3v2 标签（歌名/歌手/封面/歌词），再落成文件。
-   这样文件名可控、标签完整，而本站只发几 KB 的标签数据。
-
-第 2 条能成立的前提是：直链走 https（否则 HTTPS 站点会被混合内容拦截）、
-且 CDN 返回 `Access-Control-Allow-Origin`（否则 fetch 读不到字节）。
-只满足前者的（如酷狗 http 直链）和没有 CORS 的（酷我、咪咕）自动降级为服务端中转。
+不支持跨域、无法使用 HTTPS 或直连失败时交给服务端任务。
+无损文件由服务端校验，避免浏览器直接跳转后无法获知结果。
 """
 import base64
 import hashlib
@@ -141,7 +132,7 @@ def _sign(payload: str) -> str:
     return _b64encode(hmac.new(key, payload.encode(), hashlib.sha256).digest())[:32]
 
 
-def issue(url: str, song_name: str, singers: str, platform: str) -> str:
+def issue(url: str, song_name: str, singers: str, platform: str, *, charge_id=None) -> str:
     """把直链封装成带签名和有效期的令牌。"""
     payload = {
         "u": url,
@@ -150,6 +141,8 @@ def issue(url: str, song_name: str, singers: str, platform: str) -> str:
         "p": platform,
         "e": int(time.time()) + MAX_AGE,
     }
+    if charge_id is not None:
+        payload["cid"] = charge_id
     raw = _b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
     return f"{raw}.{_sign(raw)}"
 
