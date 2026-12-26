@@ -1,14 +1,22 @@
-"""平台注册表 + 客户端池 + 并发搜索 + 曲目会话缓存"""
+"""平台注册表 + 音源会话 + 并发搜索 + 曲目会话缓存"""
+import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+from rich.progress import Progress
 
 from . import musicdl_env  # noqa: F401
 from . import pricing, quality
 from .tagger import usable_cover
+from .searches import SearchBroker
+from .workers import BoundedPool
 from ..config import Config
 
 from musicdl.modules.sources import BuildMusicClient  # noqa: E402
+from musicdl.modules.utils import usesearchheaderscookies  # noqa: E402
 
 # 国内主流平台
 # enabled=False 表示已下线：不参与搜索、不展示、不可下载。
@@ -71,7 +79,9 @@ def is_enabled(source: str) -> bool:
 ENABLED_SOURCES = [k for k, v in PLATFORMS.items() if v.get("enabled", True)]
 DEFAULT_SOURCES = [k for k, v in PLATFORMS.items() if v.get("enabled", True) and v["default"]]
 
-_local = threading.local()
+SEARCH_POOL = BoundedPool(Config.SEARCH_WORKERS, "mp3search")
+QQ_SEARCH_POOL = BoundedPool(Config.QQ_SEARCH_WORKERS, "mp3qq")
+_SEARCH_SLOTS = threading.BoundedSemaphore(Config.SEARCH_WORKERS)
 
 
 def normalize_sources(sources):
@@ -86,24 +96,28 @@ def normalize_sources(sources):
 
 
 def get_client(source: str):
-    """每线程独立客户端，避免 session 串扰。"""
-    cache = getattr(_local, "clients", None)
-    if cache is None:
-        cache = {}
-        _local.clients = cache
-    client = cache.get(source)
-    if client is None:
-        client = BuildMusicClient(module_cfg={
-            "type": source,
-            "search_size_per_source": Config.SEARCH_SIZE_PER_SOURCE,
-            "disable_print": True,
-            "max_retries": 2,
-            "maintain_session": True,
-            # musicdl 每次搜索都会落一份 search_results.pkl，默认目录会无限膨胀
-            "work_dir": str(Config.MUSICDL_WORK_DIR),
-        })
-        cache[source] = client
-    return client
+    """每个任务独立使用客户端，避免复用工作线程时串用上次请求的会话。"""
+    return BuildMusicClient(module_cfg={
+        "type": source,
+        "search_size_per_source": Config.SEARCH_SIZE_PER_SOURCE,
+        "disable_print": True,
+        "max_retries": 2,
+        "maintain_session": True,
+        "work_dir": str(Config.MUSICDL_WORK_DIR),
+    })
+
+
+@contextmanager
+def client_session(source):
+    client = get_client(source)
+    try:
+        yield client
+    finally:
+        for owner in (client, getattr(client, "audio_link_tester", None),
+                      getattr(client, "quark_audio_link_tester", None)):
+            session = getattr(owner, "session", None)
+            if session is not None:
+                session.close()
 
 
 def needs_transcode(source: str) -> bool:
@@ -149,19 +163,48 @@ def meta_payload(source: str) -> dict:
 
 
 # ---------- 曲目会话缓存（搜索结果里的直链不暴露给前端） ----------
+@dataclass(slots=True, frozen=True, repr=False)
+class CachedTrack:
+    """仅保存交付和重建歌单条目需要的数据，不保留音源原始响应。"""
+    identifier: str | None
+    song_name: str
+    singers: str | None
+    album: str | None
+    ext: str | None
+    file_size: str | None
+    file_size_bytes: int | None
+    duration: str | None
+    duration_s: int | None
+    cover_url: str | None
+    lyric: str | None
+    download_url: str | None
+    default_download_headers: dict | None
+    default_download_cookies: dict | None
+
+    @classmethod
+    def from_song(cls, song):
+        # 只取白名单字段，独立复制可变的请求参数。
+        data = {name: getattr(song, name, None) for name in cls.__slots__}
+        for name in ("default_download_headers", "default_download_cookies"):
+            data[name] = dict(data[name]) if data[name] else None
+        return cls(**data)
+
+
 class TrackStore:
-    def __init__(self, ttl=1800, cap=4000):
-        self._data = {}
+    def __init__(self, ttl=1800, cap=Config.TRACK_CACHE_CAP):
+        self._data = OrderedDict()
         self._lock = threading.Lock()
         self.ttl = ttl
         self.cap = cap
 
     def put(self, song_info, platform):
         key = self._key(platform, song_info)
+        track = CachedTrack.from_song(song_info)
         with self._lock:
-            if len(self._data) >= self.cap:
-                self._evict()
-            self._data[key] = (time.time(), song_info, platform)
+            self._data[key] = (time.monotonic(), track, platform)
+            self._data.move_to_end(key)
+            if len(self._data) > self.cap:
+                self._data.popitem(last=False)
         return key
 
     def get(self, key):
@@ -170,18 +213,30 @@ class TrackStore:
             if not item:
                 return None
             ts, song, platform = item
-            if time.time() - ts > self.ttl:
+            if time.monotonic() - ts >= self.ttl:
                 self._data.pop(key, None)
                 return None
             return song, platform
 
-    def _evict(self):
-        now = time.time()
-        for k in [k for k, v in self._data.items() if now - v[0] > self.ttl][:500]:
-            self._data.pop(k, None)
-        if len(self._data) >= self.cap:
-            for k in sorted(self._data, key=lambda k: self._data[k][0])[: self.cap // 4]:
-                self._data.pop(k, None)
+    def current(self, tracks, stamp):
+        """底层条目已淘汰、过期或被其他音质覆盖时，短缓存也失效。"""
+        with self._lock:
+            cutoff = time.monotonic() - self.ttl
+            for track in tracks:
+                entry = self._data.get(track["track_key"])
+                if not entry or not cutoff < entry[0] <= stamp:
+                    return False
+                # 逐首推送期间，同一曲目可能已被另一个音质的检索替换。
+                if (entry[1].ext or "").lstrip(".").lower() != track["ext"]:
+                    return False
+            return True
+
+    def prune(self):
+        # 按写入时间排序，首条仍有效时其余条目也有效。
+        with self._lock:
+            cutoff = time.monotonic() - self.ttl
+            while self._data and next(iter(self._data.values()))[0] <= cutoff:
+                self._data.popitem(last=False)
 
     @staticmethod
     def _key(platform, song):
@@ -241,27 +296,14 @@ def _request_overrides(source, profile="mp3"):
 LOSSLESS_EXTS = {"flac", "wav", "ape", "alac", "wv", "tta", "dsf", "dff"}
 
 
-def search_one(source: str, keyword: str, profile: str = "mp3"):
-    started = time.time()
-    with quality.use_profile(source, profile):
-        client = get_client(source)
-        song_infos = client.search(keyword=keyword, request_overrides=_request_overrides(source, profile)) or []
-    tracks = []
-    for song in song_infos:
-        if not song.song_name:
-            continue
-        TRACKS.put(song, source)
-        tracks.append(track_payload(song, source))
-    # 小体积（mp3/ogg）优先展示：用户一眼就能挑到不用转码的版本；无损档则保持原生顺序
+def _sort_result(result, profile):
     if profile == "mp3":
-        tracks.sort(key=lambda t: 1 if t.get("ext") in LOSSLESS_EXTS else 0)
-    return {
-        "platform": source,
-        "label": PLATFORMS.get(source, {}).get("label", source),
-        "count": len(tracks),
-        "elapsed": round(time.time() - started, 2),
-        "tracks": tracks,
-    }
+        return dict(result, tracks=sorted(result["tracks"], key=lambda t: t["ext"] in LOSSLESS_EXTS))
+    return result
+
+
+def search_one(source: str, keyword: str, profile: str = "mp3"):
+    return _sort_result(search_stream(source, keyword, profile), profile)
 
 
 class _HookList(list):
@@ -285,108 +327,107 @@ class _HookList(list):
             self.append(item)
 
 
-def search_stream(source: str, keyword: str, profile: str = "mp3", on_track=None):
-    """与 search_one 等价，但每解析出一首就回调 on_track(track_dict)。
+@usesearchheaderscookies
+def _search_pages(client, keyword, overrides, emit):
+    # 复用上游的请求构造及逐页解析，在当前音源线程执行，避免再创建线程池、
+    # 终端进度刷新线程以及将完整的原始响应序列化到诊断文件。
+    urls = client._constructsearchurls(keyword=keyword, rule={}, request_overrides=overrides)
+    progress = Progress(disable=True)
+    for url in urls:
+        client._search(keyword, url, overrides, _HookList(emit), progress)
 
-    musicdl 的 search() 内部按 URL 并发调 _search，而 _search 是「逐首解析」的
-    （每首要额外请求 1~2 次拿直链），整平台要 20~30s。这里把 _search 收到的
-    song_infos 容器换成 _HookList，逐首回调，首屏几百毫秒内就能出第一首。
-    """
-    started = time.time()
-    hits = []
+
+def search_stream(source: str, keyword: str, profile: str = "mp3", on_track=None):
+    """逐首推送，普通搜索和流式搜索使用同一套解析和去重逻辑。"""
+    started = time.monotonic()
+    hits, seen = [], set()
 
     def emit(song):
-        if not song.song_name:
+        key = TrackStore._key(source, song)
+        if not song.song_name or key in seen:
             return
+        seen.add(key)
         TRACKS.put(song, source)
         payload = track_payload(song, source)
         hits.append(payload)
         if on_track is not None:
             on_track(payload)
 
-    with quality.use_profile(source, profile):
-        client = get_client(source)
-        orig = client._search
-
-        def patched(*args, **kwargs):
-            # _search(keyword, search_url, request_overrides, song_infos, progress[, progress_id])
-            args = list(args)
-            watch = target = None
-            if len(args) >= 4 and isinstance(args[3], list):
-                target, watch = args[3], _HookList(emit)
-                args[3] = watch
-            else:
-                key = next((k for k, v in kwargs.items() if isinstance(v, list)), None)
-                if key is not None:
-                    target, watch = kwargs[key], _HookList(emit)
-                    kwargs[key] = watch
-            try:
-                return orig(*args, **kwargs)
-            finally:
-                # 把钩子收到的条目写回原容器，search() 的统计/pkl 落盘才不会漏
-                if target is not None and watch is not None:
-                    target.extend(list(watch))
-
-        client._search = patched
-        try:
-            client.search(keyword=keyword, request_overrides=_request_overrides(source, profile))
-        finally:
-            try:
-                del client._search
-            except AttributeError:
-                client._search = orig
-
+    with quality.use_profile(source, profile), client_session(source) as client:
+        _search_pages(client, keyword, _request_overrides(source, profile), emit)
     return {
         "platform": source,
         "label": PLATFORMS.get(source, {}).get("label", source),
         "count": len(hits),
-        "elapsed": round(time.time() - started, 2),
+        "elapsed": round(time.monotonic() - started, 2),
         "tracks": hits,
     }
 
 
-def search_all(keyword, sources, profile="mp3"):
-    """并发搜索，按平台返回（超时的平台返回空并标注 timeout）。
+def search_error(source, message):
+    return {"platform": source, "label": PLATFORMS[source]["label"],
+            "count": 0, "elapsed": 0, "tracks": [], "error": message}
 
-    用统一的 deadline 而不是「每个平台各等一次」：后者会把各平台超时累加，
-    勾上 QQ（150s）时整个请求可能挂到 3 分钟。
-    """
+
+def _submit_search(source, fn, *args, deadline=None):
+    # QQ 排队时不占用普通音源的线程，两个池执行检索时共享全局额度。
+    pool = QQ_SEARCH_POOL if source == "QQMusicClient" else SEARCH_POOL
+
+    def run():
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        if not _SEARCH_SLOTS.acquire(timeout=remaining):
+            raise TimeoutError
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError
+            return fn(*args)
+        finally:
+            _SEARCH_SLOTS.release()
+
+    wait = 0 if deadline is None else max(0, deadline - time.monotonic())
+    return pool.submit(run, wait=wait)
+
+
+def _make_search_broker():
+    return SearchBroker(
+        Config.SEARCH_CACHE_SECONDS, Config.SEARCH_CACHE_CAP, _submit_search,
+        lambda *args: search_stream(*args), search_error,
+        lambda tracks, stamp: TRACKS.current(tracks, stamp),
+    )
+
+
+SEARCHES = _make_search_broker()
+
+
+def search_all(keyword, sources, profile="mp3", *, fresh=False):
+    """和流式搜索共享音源任务，普通接口在副本中按原规则排列音质。"""
     sources = normalize_sources(sources)
-    if not sources:
-        return []
-    deadline = time.time() + max(source_timeout(s) for s in sources)
+    deadline = time.monotonic() + max(source_timeout(s) for s in sources)
     done = {}
-    pool = ThreadPoolExecutor(max_workers=min(len(sources), 5))
-    futures = {pool.submit(search_one, s, keyword, profile): s for s in sources}
-    try:
-        for fut in as_completed(futures, timeout=max(0.1, deadline - time.time())):
-            src = futures[fut]
+    with SEARCHES.subscribe(keyword, sources, profile, fresh=fresh) as events:
+        while len(done) < len(sources):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                done[src] = fut.result()
-            except Exception as err:
-                done[src] = {
-                    "platform": src, "label": PLATFORMS.get(src, {}).get("label", src),
-                    "count": 0, "elapsed": 0, "tracks": [], "error": str(err)[:200],
-                }
-    except FutureTimeout:
-        pass
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-    results = []
-    for src in sources:
-        if src in done:
-            results.append(done[src])
-        else:
-            results.append({
-                "platform": src, "label": PLATFORMS.get(src, {}).get("label", src),
-                "count": 0, "elapsed": source_timeout(src), "tracks": [], "error": "timeout",
-            })
-    return results
+                kind, src, payload = events.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if kind == "platform":
+                done[src] = _sort_result(payload, profile)
+    return [done[src] if src in done else search_error(src, "timeout") for src in sources]
 
 
 def search_specific(source, keyword, profile="mp3"):
     """针对某个平台重新检索（用于无损档或链接失效后的补救）。"""
     if not is_enabled(source):
         raise RuntimeError("该音源已下线")
-    return search_one(source, keyword, profile)
+    # 已付费任务允许等待队列空位，排队时间计入本次音源预算。
+    timeout = source_timeout(source)
+    deadline = time.monotonic() + timeout
+    # 换源时原链接可能已经失效，直接重新解析，避免复用刚失败的结果。
+    future = _submit_search(source, search_one, source, keyword, profile, deadline=deadline)
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    finally:
+        future.cancel()

@@ -80,10 +80,7 @@ def _bootstrap_admin():
 
 
 def _prune_musicdl_dir(max_age=6 * 3600):
-    """musicdl 每次搜索都会写 <plat>/<时间戳 关键词>/search_results.pkl。
-
-    它只是库自己的诊断缓存，本站完全不用，留着会一天天把磁盘吃掉。
-    """
+    """清理旧版本及音源库遗留的诊断缓存。"""
     import shutil
     root = Path(Config.MUSICDL_WORK_DIR)
     if not root.exists():
@@ -105,9 +102,17 @@ def _prune_musicdl_dir(max_age=6 * 3600):
 
 
 def _cleanup_loop():
-    from .services import pipeline
+    from .services import direct, pipeline, platforms, playlists
+    next_disk_cleanup = 0
     while True:
         try:
+            platforms.TRACKS.prune()
+            platforms.SEARCHES.prune()
+            playlists.prune()
+            direct.prune()
+            if time.monotonic() < next_disk_cleanup:
+                continue
+            next_disk_cleanup = time.monotonic() + 1800
             removed = pipeline.cleanup_cache()
             if removed:
                 log.info("缓存清理：移除 %s 个过期文件", removed)
@@ -116,7 +121,8 @@ def _cleanup_loop():
                 log.info("清理 musicdl 搜索缓存：%s 个目录", pruned)
         except Exception as err:
             log.warning("缓存清理失败：%s", err)
-        time.sleep(1800)
+        finally:
+            time.sleep(300)
 
 
 def create_app():

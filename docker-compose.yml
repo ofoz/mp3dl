@@ -10,6 +10,9 @@ services:
     image: mp3dl:latest
     container_name: mp3dl
     restart: unless-stopped
+    # 适配 2 GB 主机，可在项目 .env 覆盖；保留文件缓存和突发任务的余量。
+    mem_limit: "${MP3DL_MEM_LIMIT:-512m}"
+    mem_reservation: "${MP3DL_MEM_RESERVATION:-128m}"
 
     # 所有配置集中放 .env（与 README 的配置项同名），不写进 compose 文件
     env_file:
@@ -17,6 +20,7 @@ services:
 
     environment:
       TZ: Asia/Shanghai
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
 
     ports:
       # 只绑宿主回环，公网流量必须经 OpenResty 进来（终止 TLS、限流、日志）

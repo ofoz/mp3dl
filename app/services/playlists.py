@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..config import Config
 from . import platforms, quality
+from .workers import BoundedPool
 
 # 域名 -> 平台（含已下线平台，用于给出明确提示）
 HOST_RULES = [
@@ -28,6 +29,7 @@ HOST_RULES = [
 _tasks = {}
 _lock = threading.Lock()
 TASK_TTL = 1800
+PARSE_POOL = BoundedPool(Config.PLAYLIST_WORKERS, "mp3parse")
 
 
 def detect_source(url: str):
@@ -83,9 +85,12 @@ def _fetch_playlist_name(platform: str, pid: str) -> str:
 def start_parse(url: str) -> str:
     task_id = uuid.uuid4().hex
     with _lock:
-        _gc()
         _tasks[task_id] = {"status": "running", "started": time.time(), "tracks": [], "title": "", "error": ""}
-    threading.Thread(target=_run_parse, args=(task_id, url), daemon=True).start()
+        try:
+            PARSE_POOL.submit(_run_parse, task_id, url)
+        except Exception:
+            _tasks.pop(task_id, None)
+            raise
     return task_id
 
 
@@ -116,9 +121,11 @@ def _run_parse(task_id, url):
         if not platforms.PLATFORMS.get(source, {}).get("playlist"):
             raise ValueError(f"{platforms.PLATFORMS.get(source, {}).get('label', source)} 暂不支持歌单解析")
 
-        with quality.use_profile(source, "mp3"):
-            client = platforms.get_client(source)
+        with quality.use_profile(source, "mp3"), platforms.client_session(source) as client:
+            # 内置音源在解析期间就停止，外部旧版音源仍由下面的切片兜底。
+            client.max_playlist_tracks = Config.MAX_PLAYLIST_TRACKS
             song_infos = client.parseplaylist(url) or []
+            parsed_title = getattr(client, "cur_playlist_name", "")
 
         tracks, seen = [], set()
         for song in song_infos[: Config.MAX_PLAYLIST_TRACKS]:
@@ -132,13 +139,17 @@ def _run_parse(task_id, url):
             platforms.TRACKS.put(song, source)
             tracks.append(platforms.track_payload(song, source))
 
+        # 网络请求不能持有任务锁，也无需在等待时保留原始歌单响应。
+        del song_infos
+        title = (parsed_title if isinstance(parsed_title, str) and parsed_title
+                 and not parsed_title.startswith("playlist-") else _clean_title(source, url, len(tracks)))
         with _lock:
             task = _tasks.get(task_id)
             if task is not None:
                 task.update({
                     "status": "done" if tracks else "empty",
                     "tracks": tracks,
-                    "title": _clean_title(source, url, len(tracks)),
+                    "title": title,
                     "error": "" if tracks else "没有解析到曲目，可能是私密歌单或链接已失效",
                 })
     except Exception as err:
@@ -148,7 +159,8 @@ def _run_parse(task_id, url):
                 task.update({"status": "failed", "error": str(err)[:200]})
 
 
-def _gc():
+def prune():
     cutoff = time.time() - TASK_TTL
-    for key in [k for k, v in _tasks.items() if v["started"] < cutoff]:
-        _tasks.pop(key, None)
+    with _lock:
+        for key in [k for k, v in _tasks.items() if v["started"] < cutoff]:
+            _tasks.pop(key, None)

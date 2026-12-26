@@ -2,12 +2,11 @@
 import os
 import tempfile
 
-import av
-
 
 def to_mp3(src_path: str, dst_path: str, bitrate: int = 320) -> bool:
     """把 src_path 转成 MP3 写到 dst_path，成功返回 True。"""
     try:
+        import av
         with av.open(src_path, mode="r") as in_container:
             in_stream = next((s for s in in_container.streams if s.type == "audio"), None)
             if in_stream is None:
@@ -38,6 +37,7 @@ def to_mp3(src_path: str, dst_path: str, bitrate: int = 320) -> bool:
 
 def probe_duration(path: str, quality: str = "") -> int | None:
     try:
+        import av
         with av.open(path, mode="r") as container:
             if quality:
                 if not container.streams.audio:

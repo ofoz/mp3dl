@@ -151,7 +151,23 @@ MP3DL_ADMIN_PASSWORD=<强密码，至少 12 位，别用示例值>
 # ---------- 搜索 / 任务 ----------
 MP3DL_SEARCH_SIZE=6
 MP3DL_SOURCE_TIMEOUT=45
+# QQ 使用独立队列，运行中的检索也计入总上限
+MP3DL_SEARCH_WORKERS=16
+MP3DL_QQ_SEARCH_WORKERS=3
+# 缓存按平台、关键词、音质计数。设置为 0 秒只合并进行中的请求
+MP3DL_SEARCH_CACHE_SECONDS=60
+MP3DL_SEARCH_CACHE_CAP=256
+MP3DL_PLAYLIST_WORKERS=3
+MP3DL_TRACK_CACHE_CAP=4000
+
+# Docker Compose 内存配置
+MP3DL_MEM_LIMIT=512m
+MP3DL_MEM_RESERVATION=128m
+MALLOC_ARENA_MAX=2
+
+# ---------- 下载与转码并发 ----------
 MP3DL_JOB_WORKERS=3
+MP3DL_MAX_TRANSCODE=2
 MP3DL_MAX_PLAYLIST=200
 MP3DL_MAX_BATCH=100
 
@@ -650,6 +666,21 @@ docker stats mp3dl --no-stream         # CPU / 内存 / 网络
 - 缓存上限 `MP3DL_CACHE_MAX_GB` 按磁盘余量设；`MP3DL_FILE_KEEP_HOURS`（默认 24）控制单曲缓存从最后一次被下载起保留多久，超了按 LRU 删到 80%。
 - 定期看 `storage/mp3dl.db` 体积，长期运行后明显膨胀就停服执行一次 `VACUUM`。
 - 需要挂 CDN（Cloudflare 等）时：`MP3DL_TRUSTED_PROXIES` 要加上 CDN 回源网段，否则用户 IP 全变成 CDN 节点。
+
+### 内存配置与升级
+
+- 从旧版升级时先备份现有 `.env`。保留站点、密钥、计费等原有配置，只合并第 4 节的并发和内存参数。已有 `MP3DL_JOB_WORKERS=3` 可保留，转码建议 `MP3DL_MAX_TRANSCODE=2`。旧配置中显式设置的值优先。
+- 搜索总并发默认 16，QQ 音乐单独排队，最多占其中 3 个名额。普通及流式搜索按音源、关键词和音质合并，成功且非空的结果默认缓存 60 秒，最多 256 组。下载换源重新解析链接。每个活跃的流式连接仍占一个 HTTP 线程。
+- Compose 的 `MP3DL_MEM_LIMIT` 是硬上限，`MP3DL_MEM_RESERVATION` 是软限制。`MALLOC_ARENA_MAX` 限制 glibc 分配区数量。以上参数由项目目录下的 `.env` 提供，宿主 Shell 中的同名变量优先。
+- 在无活动下载任务时按第 9 节重建容器。先运行 `docker compose config -q` 校验。重建后可用下列命令核对限制、当前占用和内存不足记录，无需输出完整环境变量。
+
+```bash
+docker inspect -f 'limit={{.HostConfig.Memory}} reservation={{.HostConfig.MemoryReservation}} oom={{.State.OOMKilled}}' mp3dl
+docker stats --no-stream mp3dl
+docker exec mp3dl sh -c 'cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.swap.current'
+```
+
+最后一条适用于提供上述文件的 cgroup v2 主机。默认 512 MiB 硬上限和 128 MiB 软限制分别对应 536870912 和 134217728 字节。上线后观察批量下载、转码、歌单并发时的峰值及 `oom_kill`，接近上限时先降低并发，或根据宿主机余量调高硬上限。不要增加 Gunicorn 工作进程。
 
 ### 容量估算
 

@@ -34,6 +34,13 @@ def _file_keep_hours():
     return 24
 
 
+def _positive(key, default):
+    value = _env(key, default, int)
+    if value < 1:
+        raise ValueError(f"{key} 必须是正整数")
+    return value
+
+
 class Config:
     # 服务
     HOST = _env("MP3DL_HOST", "127.0.0.1")
@@ -53,8 +60,7 @@ class Config:
     CACHE_DIR = STORAGE_DIR / "cache"
     TMP_DIR = STORAGE_DIR / "tmp"
     DB_PATH = Path(_env("MP3DL_DB", str(STORAGE_DIR / "mp3dl.db")))
-    # musicdl 每次搜索都会把结果 pickle 落盘（它自己的诊断缓存），
-    # 默认落在工作目录下会无限膨胀，统一收到 storage 里并定期清掉。
+    # 音源库工作目录和历史诊断缓存统一放在 storage 内。
     MUSICDL_WORK_DIR = Path(_env("MP3DL_MUSICDL_DIR", str(STORAGE_DIR / "musicdl")))
 
     # musicdl 源码位置（vendor）：仓库自带的 vendor/ 优先，
@@ -65,13 +71,19 @@ class Config:
     )))
 
     # 搜索
-    SEARCH_SIZE_PER_SOURCE = _env("MP3DL_SEARCH_SIZE", 6, int)
-    SOURCE_TIMEOUT = _env("MP3DL_SOURCE_TIMEOUT", 45, int)
+    SEARCH_SIZE_PER_SOURCE = _positive("MP3DL_SEARCH_SIZE", 6)
+    SOURCE_TIMEOUT = _positive("MP3DL_SOURCE_TIMEOUT", 45)
+    SEARCH_WORKERS = _positive("MP3DL_SEARCH_WORKERS", 16)
+    QQ_SEARCH_WORKERS = min(SEARCH_WORKERS, _positive("MP3DL_QQ_SEARCH_WORKERS", 3))
+    SEARCH_CACHE_SECONDS = max(0, _env("MP3DL_SEARCH_CACHE_SECONDS", 60, int))
+    SEARCH_CACHE_CAP = _positive("MP3DL_SEARCH_CACHE_CAP", 256)
+    PLAYLIST_WORKERS = _positive("MP3DL_PLAYLIST_WORKERS", 3)
+    TRACK_CACHE_CAP = _positive("MP3DL_TRACK_CACHE_CAP", 4000)
 
     # 下载 / 转码
-    MAX_TRANSCODE = _env("MP3DL_MAX_TRANSCODE", 3, int)
-    JOB_WORKERS = _env("MP3DL_JOB_WORKERS", 3, int)
-    MAX_PLAYLIST_TRACKS = _env("MP3DL_MAX_PLAYLIST", 200, int)
+    MAX_TRANSCODE = _positive("MP3DL_MAX_TRANSCODE", 2)
+    JOB_WORKERS = _positive("MP3DL_JOB_WORKERS", 3)
+    MAX_PLAYLIST_TRACKS = _positive("MP3DL_MAX_PLAYLIST", 200)
     # 搜索结果「批量下载」单次最多提交多少首（每首各建一个任务，逐首交付）
     MAX_BATCH_TRACKS = _env("MP3DL_MAX_BATCH", 100, int)
     MP3_BITRATE = _env("MP3DL_MP3_BITRATE", 320, int)

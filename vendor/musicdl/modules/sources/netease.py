@@ -710,8 +710,11 @@ class NeteaseMusicClient(BaseMusicClient):
     '''parseplaylist'''
     @useparseheaderscookies
     def parseplaylist(self, playlist_url: str, request_overrides: dict = None):
+        max_tracks = getattr(self, 'max_playlist_tracks', None)
         # init
-        playlist_url, playlist_id = self.session.head(playlist_url, allow_redirects=True, **(request_overrides := dict(request_overrides or {}))).url, None
+        request_overrides = dict(request_overrides or {})
+        head_options = {"timeout": (3, 8), **request_overrides}
+        playlist_url, playlist_id = self.session.head(playlist_url, allow_redirects=True, **head_options).url, None
         with suppress(Exception): playlist_id, song_infos = parse_qs(urlparse(urlparse(playlist_url).fragment).query, keep_blank_values=True).get('id')[0], []
         if not playlist_id: playlist_id, song_infos = urlparse(playlist_url).path.strip('/').split('/')[-1].removesuffix('.html').removesuffix('.htm'), []
         if (not (hostname := obtainhostname(url=playlist_url))) or (not hostmatchessuffix(hostname, NETEASE_MUSIC_HOSTS)): return song_infos
@@ -723,6 +726,8 @@ class NeteaseMusicClient(BaseMusicClient):
             main_progress_id = main_process_context.add_task(f"{len(tracks_in_playlist)} Songs Found in Playlist {playlist_id} >>> Completed (0/{len(tracks_in_playlist)}) SongInfo", total=len(tracks_in_playlist))
             idx = -1
             for idx, track_info in enumerate(tracks_in_playlist):
+                if max_tracks and len(song_infos) >= max_tracks:
+                    break
                 if idx > 0: main_process_context.advance(main_progress_id, 1); main_process_context.update(main_progress_id, description=f"{len(tracks_in_playlist)} Songs Found in Playlist {playlist_id} >>> Completed ({idx}/{len(tracks_in_playlist)}) SongInfo")
                 song_info = SongInfo(source=self.source, raw_data={'search': track_info, 'download': {}, 'lyric': {}, 'quality': MUSIC_QUALITIES[-1]})
                 song_info_flac = self._parsewiththirdpartapis(search_result=track_info, request_overrides=request_overrides)

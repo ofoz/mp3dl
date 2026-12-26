@@ -226,6 +226,8 @@ mp3dl/
 │       ├── pricing.py       计费：定价 / 免费额度 / 积分扣减与退回 / 卡密
 │       ├── quality.py       音质档位（MP3 320k / 无损）上下文切换
 │       ├── platforms.py     平台注册表 + 并发搜索 + 曲目缓存
+│       ├── searches.py      同词搜索合并、事件分发与结果缓存
+│       ├── workers.py       搜索、歌单解析的有界线程池
 │       ├── pipeline.py      下载 -> 转码 -> 打标 -> 入库
 │       ├── transcode.py     PyAV 转 MP3
 │       ├── tagger.py        mutagen 写 ID3/封面/歌词 + 封面抓取白名单
@@ -409,12 +411,33 @@ curl -b ck.txt localhost:9080/api/admin/stats
 |---|---|---|
 | `MP3DL_SEARCH_SIZE` | 6 | 每个平台返回多少条 |
 | `MP3DL_SOURCE_TIMEOUT` | 45 | 单平台搜索超时兜底（QQ 单独配了 150，见平台元数据 `timeout`） |
-| `MP3DL_JOB_WORKERS` | 3 | 并发下载/转码数，1C2G 建议 2~3 |
-| `MP3DL_MAX_TRANSCODE` | 3 | 同时转码上限 |
+| `MP3DL_SEARCH_WORKERS` | 16 | 所有请求共享的音源检索并发，含流式搜索、普通搜索、健康检查和下载换源 |
+| `MP3DL_QQ_SEARCH_WORKERS` | 3 | QQ 音乐独立排队，执行时计入搜索总上限 |
+| `MP3DL_SEARCH_CACHE_SECONDS` | 60 | 搜索结果有效秒数，设为 0 只合并进行中的搜索 |
+| `MP3DL_SEARCH_CACHE_CAP` | 256 | 按音源、关键词和音质组合计数，超限先淘汰最早完成的结果 |
+| `MP3DL_PLAYLIST_WORKERS` | 3 | 同时解析的歌单数 |
+| `MP3DL_TRACK_CACHE_CAP` | 4000 | 最多缓存的曲目数，按写入时间淘汰，30 分钟有效 |
+| `MP3DL_JOB_WORKERS` | 3 | 后台下载任务并发，旧版 .env 中的显式配置优先 |
+| `MP3DL_MAX_TRANSCODE` | 2 | 同时执行的 MP3 转码数，独立于下载并发 |
 | `MP3DL_MAX_PLAYLIST` | 200 | 单次歌单上限 |
 | `MP3DL_MAX_BATCH` | 100 | 搜索结果批量单次上限 |
 | `MP3DL_MP3_BITRATE` | 320 | 转码目标码率 |
 | `MP3DL_MP3_BROWSER` | 1 | MP3 优先浏览器直连（0 = 全部走服务端中转） |
+
+### 内存和排队
+
+Compose 默认设置 `MP3DL_MEM_LIMIT=512m`、`MP3DL_MEM_RESERVATION=128m` 和 `MALLOC_ARENA_MAX=2`。
+Gunicorn 使用 1 个工作进程和 16 个 HTTP 线程。每个活跃的流式连接会占用一个 HTTP 线程，生产调整见 [部署说明](deploy/DEPLOY.md#内存配置与升级)。
+
+默认最多同时执行 16 个音源检索，其中 QQ 音乐最多占 3 个名额。普通音源、QQ 音乐和歌单解析各有独立线程池，池内最多再排两批任务。
+队列满时搜索按平台返回忙碌提示，歌单解析返回 HTTP 503。下载任务换源在该平台超时预算内等候空位，重新解析链接。
+
+普通搜索和流式搜索共享相同音源、关键词和音质的检索，仍按每次请求限流。晚加入的用户会先收到已推送的曲目。
+最后一位用户退出后取消尚未开始的检索，正在执行的上游请求仍需结束或超时才能释放工作线程。
+仅缓存成功且非空的结果，从检索完成起计时，命中不延长有效期。关联曲目过期、被淘汰或被后续检索覆盖时会重新搜索。
+
+曲目缓存只保存交付需要的字段。后台每 5 分钟清理过期的曲目、搜索结果、歌单解析结果和跨域探测结果。
+搜索直接在音源工作线程中逐页执行，逐首推送。转码和音频校验首次执行时加载 PyAV。
 
 ### 计费
 
@@ -453,7 +476,18 @@ curl -b ck.txt localhost:9080/api/admin/stats
 
 ## 测试
 
-测试全部基于 Flask `test_client`，**不依赖外网**，可以直接在开发机跑：
+内存、并发和下载换源回归可离线执行。以下命令使用临时数据，不需要真实账号或音源。
+
+```bash
+python tests/test_memory.py
+python tests/test_search_sharing.py
+python tests/test_download_fallback.py
+MALLOC_ARENA_MAX=2 python tests/bench_memory.py
+```
+
+最后一条在 Linux 上读取当前 Python 进程的 RSS 和历史峰值。测试包含并发客户端初始化、4000 条模拟缓存（每条附加 8 KiB 原始响应）和 6 次静音转码。该结果不包含 Gunicorn 主进程和容器文件缓存。
+
+其他脚本中部分会访问外部平台或写入数据库，请使用独立测试环境。
 
 ```bash
 cd mp3dl
@@ -543,7 +577,7 @@ python tools/clean_test_data.py --yes --keep-cache   # 保留音频缓存
 | 单曲音频（mp3/flac） | `storage/cache/` | `MP3DL_FILE_KEEP_HOURS`（默认 **24 小时**） | 从**最后一次被下载**（`last_access`）起算，不是首次生成时间；命中缓存会刷新计时 |
 | 打包 ZIP | `storage/tmp/zip/` | **1 小时** | 正常响应结束即删，这是「发到一半断线」的兜底 |
 | 下载临时文件 | `storage/tmp/*.src` | **立即** | 下载/转码完成在 `finally` 里删，失败也不留 |
-| musicdl 搜索缓存 | `storage/musicdl/` | **6 小时** | 库自身的 `search_results.pkl`，本站不用；启动时也会清一次 |
+| musicdl 历史缓存 | `storage/musicdl/` | **6 小时** | 启动时清理旧版诊断文件，当前搜索不写入 `search_results.pkl` |
 | 限流计数 | 数据库 `rate_events` | **7 天** | 每轮清理顺带 GC |
 
 超出 `MP3DL_CACHE_MAX_GB`（默认 20GB）时，按 `last_access` 升序（最久未访问优先）

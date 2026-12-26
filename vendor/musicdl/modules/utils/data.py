@@ -53,12 +53,20 @@ class SongInfo:
     protocol: Optional[str] = 'HTTP' # should be in {'HTTP', 'HLS'}
     @property
     def with_valid_download_url(self) -> bool:
+        if self.episodes:
+            return all(eps.with_valid_download_url for eps in self.episodes)
+        if self.downloaded_contents:
+            return True
+        if not isinstance(self.download_url_status, dict) or not self.download_url_status.get('ok'):
+            return False
+        if isinstance(self.download_url, str):
+            return self.download_url.startswith('http')
+        if self.download_url is None:
+            return False
+        # 普通直链无需加载其他平台的流媒体依赖。
         from ..utils.tidalutils import StreamUrl as TidalStreamObj
         from ..utils.appleutils import DownloadItem as AppleStreamObj
-        if self.episodes: return all([eps.with_valid_download_url for eps in self.episodes])
-        is_valid_download_url_format = self.download_url.startswith('http') if isinstance(self.download_url, str) else isinstance(self.download_url, (TidalStreamObj, AppleStreamObj))
-        is_downloadable, with_downloaded_contents = isinstance(self.download_url_status, dict) and self.download_url_status.get('ok'), bool(self.downloaded_contents)
-        return bool(with_downloaded_contents or (is_valid_download_url_format and is_downloadable))
+        return isinstance(self.download_url, (TidalStreamObj, AppleStreamObj))
     # save info
     work_dir: Optional[str] = './'
     _save_path: Optional[str] = None

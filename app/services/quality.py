@@ -8,11 +8,9 @@ musicdl 各音源在解析直链时会遍历「音质优先级列表」取第一
 两个坑（已处理）：
 1. 列表必须保留原有档位、无损档必须保持原始顺序，
    否则源码里 `MUSIC_QUALITIES.index(...)` 会抛错，退回 mp3。
-2. BaseMusicClient.search 内部会开线程池，普通 threading.local 传不进子线程，
-   所以用 contextvars，并给 ThreadPoolExecutor.submit 打上上下文继承补丁。
+2. 每个音源在工作线程内设置音质并直接逐页搜索，退出时恢复上下文。
 """
 import contextvars
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from . import musicdl_env  # noqa: F401  确保 sys.path 已就绪
@@ -34,8 +32,6 @@ TARGETS = {
 }
 DEFAULT_PROFILE = "mp3"
 PROFILES = {}
-
-_ctx = contextvars.ContextVar("mp3dl_profile", default=None)
 
 
 class ProfileList:
@@ -72,7 +68,6 @@ class ProfileList:
 
 _proxies = {}
 _patched = False
-_pool_patched = False
 
 
 def _resolve_target(kind):
@@ -83,28 +78,15 @@ def _resolve_target(kind):
     return module, kind
 
 
-def _patch_pool():
-    """让线程池任务继承提交方的 contextvars。"""
-    global _pool_patched
-    if _pool_patched:
-        return
-    original = ThreadPoolExecutor.submit
-
-    def submit(self, fn, /, *args, **kwargs):
-        ctx = contextvars.copy_context()
-        return original(self, ctx.run, fn, *args, **kwargs)
-
-    ThreadPoolExecutor.submit = submit
-    _pool_patched = True
-
-
 def init():
     """进程启动时调用一次。"""
     global _patched
     if _patched:
         return
-    _patch_pool()
+    from .platforms import ENABLED_SOURCES
     for name, (kind, attr, profiles) in TARGETS.items():
+        if name not in ENABLED_SOURCES:
+            continue
         obj, _ = _resolve_target(kind)
         original = list(getattr(obj, attr, []) or [])
         if not original:
@@ -125,15 +107,14 @@ def init():
 
 @contextmanager
 def use_profile(platform: str, profile: str = DEFAULT_PROFILE):
-    """在 with 块内（含其派生的线程任务）使用指定音质档位。"""
+    """在当前工作线程的 with 块内使用指定音质档位。"""
     proxy = _proxies.get(platform)
     values = PROFILES.get(platform, {}).get(profile)
     if proxy is None or not values:
         yield
         return
-    prev = proxy._local.get(None)
     token = proxy._local.set(list(values))
     try:
         yield
     finally:
-        proxy._local.reset(token) if prev is None else proxy._local.set(prev)
+        proxy._local.reset(token)

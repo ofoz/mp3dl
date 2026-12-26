@@ -26,6 +26,15 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 from ..utils import LoggerHandle, AudioLinkTester, SongInfo, SongInfoUtils, HLSDownloader, IOUtils, usedownloadheaderscookies, usesearchheaderscookies, useparseheaderscookies, cookies2dict, cookies2string, optionalimport, optionalimportfrom
 
 
+def _sample_user_agents():
+    # 仅保留少量字符串，每个进程只解析一次浏览器数据库。
+    agents = UserAgent()
+    return tuple(agents.random for _ in range(32))
+
+
+_USER_AGENTS = _sample_user_agents()
+
+
 '''BaseMusicClientKwargs'''
 class BaseMusicClientKwargs(TypedDict, total=False):
     search_size_per_source: int
@@ -90,9 +99,9 @@ class BaseMusicClient():
         self.max_retries = max(max_retries, 1)
         # headers and ua trick
         self.random_update_ua = random_update_ua
-        self.default_search_headers = {'User-Agent': UserAgent().random}
-        self.default_download_headers = {'User-Agent': UserAgent().random}
-        self.default_parse_headers = {'User-Agent': UserAgent().random}
+        self.default_search_headers = {'User-Agent': random.choice(_USER_AGENTS)}
+        self.default_download_headers = {'User-Agent': random.choice(_USER_AGENTS)}
+        self.default_parse_headers = {'User-Agent': random.choice(_USER_AGENTS)}
         self.default_headers = self.default_search_headers
         # cookies
         self.default_search_cookies = cookies2dict(default_search_cookies)
@@ -272,10 +281,11 @@ class BaseMusicClient():
         return proxies
     '''get'''
     def get(self, url, **kwargs):
+        kwargs.setdefault('timeout', (8, 30))
         if 'cookies' not in kwargs: kwargs['cookies'] = self.default_cookies
         if 'impersonate' not in kwargs and self.enable_curl_cffi: kwargs['impersonate'] = random.choice(self.cc_impersonates)
         for _ in range(self.max_retries):
-            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
+            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': random.choice(_USER_AGENTS)})
             proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
             try: (resp := self.session.get(url, proxies=proxies, **kwargs)).raise_for_status()
             except Exception as err: self.logger_handle.error(f'{self.source}.get >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue
@@ -283,10 +293,11 @@ class BaseMusicClient():
         return resp
     '''post'''
     def post(self, url, **kwargs):
+        kwargs.setdefault('timeout', (8, 30))
         if 'cookies' not in kwargs: kwargs['cookies'] = self.default_cookies
         if 'impersonate' not in kwargs and self.enable_curl_cffi: kwargs['impersonate'] = random.choice(self.cc_impersonates)
         for _ in range(self.max_retries):
-            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
+            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': random.choice(_USER_AGENTS)})
             proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
             try: (resp := self.session.post(url, proxies=proxies, **kwargs)).raise_for_status()
             except Exception as err: self.logger_handle.error(f'{self.source}.post >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue

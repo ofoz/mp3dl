@@ -483,6 +483,7 @@ class QQMusicClient(BaseMusicClient):
     '''parseplaylist'''
     @useparseheaderscookies
     def parseplaylist(self, playlist_url: str, request_overrides: dict = None):
+        max_tracks = getattr(self, 'max_playlist_tracks', None)
         # init
         playlist_url = self.session.head(playlist_url, allow_redirects=True, timeout=(3, 8), **dict(request_overrides := request_overrides or {})).url
         parsed_q = parse_qs(urlparse(playlist_url).query, keep_blank_values=False)
@@ -500,7 +501,7 @@ class QQMusicClient(BaseMusicClient):
         tracks_in_playlist = (safeextractfromdict((playlist_result := resp2json(resp=resp)), ['cdlist', 0, 'songlist'], []) or safeextractfromdict(playlist_result, ['cdlist', 0, 'list'], []) or safeextractfromdict(playlist_result, ['songlist'], []) or [])
         # 极速 Web 模式：直接基于歌单元数据快速组装，避免逐首探测导致网关 504 超时
         if getattr(self, 'fast_metadata_mode', True) or os.environ.get('MUSICDL_FAST_PLAYLIST', 'true').lower() == 'true':
-            for track_info in tracks_in_playlist:
+            for track_info in tracks_in_playlist[:max_tracks]:
                 song_name = legalizestring(track_info.get('title') or track_info.get('songname') or '未知歌曲')
                 singers = legalizestring(', '.join([singer.get('name') for singer in (track_info.get('singer', []) or []) if isinstance(singer, dict) and singer.get('name')]) or '未知歌手')
                 album = legalizestring(safeextractfromdict(track_info, ['album', 'title'], None) or track_info.get('albumname') or '')
@@ -528,6 +529,8 @@ class QQMusicClient(BaseMusicClient):
             main_progress_id = main_process_context.add_task(f"{len(tracks_in_playlist)} Songs Found in Playlist {playlist_id} >>> Completed (0/{len(tracks_in_playlist)}) SongInfo", total=len(tracks_in_playlist))
             idx = -1
             for idx, track_info in enumerate(tracks_in_playlist):
+                if max_tracks and len(song_infos) >= max_tracks:
+                    break
                 if idx > 0: main_process_context.advance(main_progress_id, 1); main_process_context.update(main_progress_id, description=f"{len(tracks_in_playlist)} Songs Found in Playlist {playlist_id} >>> Completed ({idx}/{len(tracks_in_playlist)}) SongInfo")
                 song_info = SongInfo(source=self.source, raw_data={'search': track_info, 'download': {}, 'lyric': {}})
                 song_info_flac = self._parsewiththirdpartapis(search_result=track_info, request_overrides=request_overrides)

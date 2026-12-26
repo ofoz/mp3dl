@@ -45,6 +45,13 @@ def _host_is_public(host: str) -> bool:
     return True
 
 
+def prune():
+    cutoff = time.time() - CORS_TTL
+    with _cors_lock:
+        for key in [k for k, (_, ts) in _cors_cache.items() if ts <= cutoff]:
+            _cors_cache.pop(key, None)
+
+
 def cors_allowed(url: str, origin: str = "") -> bool:
     """探测 CDN 是否允许浏览器跨域读取该直链。
 

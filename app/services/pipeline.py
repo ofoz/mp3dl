@@ -2,6 +2,7 @@
 import hashlib
 import os
 import tempfile
+import threading
 import time
 
 import requests
@@ -35,6 +36,7 @@ class DownloadFailed(Exception):
 
 # 单曲上限：正常无损 30~130MB，给到 500MB 足够，同时挡住异常无穷流
 MAX_TRACK_BYTES = 500 * 1024 * 1024
+_TRANSCODE_SLOTS = threading.BoundedSemaphore(Config.MAX_TRANSCODE)
 
 
 def file_id_of(platform, song, target_quality):
@@ -111,10 +113,11 @@ def ensure_file(song, platform, target_quality="mp3", track_meta=None, on_status
         fetch_to_file(song.download_url, tmp_src, platform, song)
         output = tmp_src
         if final_ext == "mp3" and src_ext != "mp3":
-            status("transcoding")
             output = os.path.join(work, "output.mp3")
-            if not transcode.to_mp3(tmp_src, output, Config.MP3_BITRATE):
-                raise DownloadFailed("转码失败")
+            with _TRANSCODE_SLOTS:
+                status("transcoding")
+                if not transcode.to_mp3(tmp_src, output, Config.MP3_BITRATE):
+                    raise DownloadFailed("转码失败")
 
         duration = transcode.probe_duration(output, target_quality)
         if duration is None:

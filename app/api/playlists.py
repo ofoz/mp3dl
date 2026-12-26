@@ -4,6 +4,7 @@ from flask import Blueprint, g, jsonify, request
 from .. import ratelimit, security
 from ..config import Config
 from ..services import platforms, playlists, pricing
+from ..services.workers import PoolBusy
 from . import download
 
 bp = Blueprint("playlist", __name__, url_prefix="/api/playlist")
@@ -34,7 +35,10 @@ def parse():
             "error": f"{meta.get('label', source)} {meta.get('offline_reason', '已下线')}",
             "code": "platform_offline",
         }), 400
-    task_id = playlists.start_parse(url)
+    try:
+        task_id = playlists.start_parse(url)
+    except PoolBusy as err:
+        return jsonify({"error": str(err), "code": "playlist_busy"}), 503
     return jsonify({"task_id": task_id, "platform": source,
                     "platform_label": platforms.PLATFORMS.get(source, {}).get("label", source)})
 
